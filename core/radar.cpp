@@ -459,8 +459,8 @@ static void tagText(const Settings &set, const Aircraft &a, char *route, size_t 
   int n = 0;
   if (isEmergencySquawk(a.squawk)) n += snprintf(data + n, dn - n, "%s ", a.squawk);
   if (set.tag_type && a.type[0]) n += snprintf(data + n, dn - n, "%s ", typeShown(set, a.type));
-  if (set.tag_level) n += snprintf(data + n, dn - n, "FL%03d ", a.alt_ft / 100);
-  if (set.tag_speed) n += snprintf(data + n, dn - n, "%dkt ", (int)a.speed_kt);
+  if (set.tag_level) n += snprintf(data + n, dn - n, imperialUnits(set.units) ? "FL%03d " : "%dm ", imperialUnits(set.units) ? a.alt_ft / 100 : altitudeMeters(a.alt_ft));
+  if (set.tag_speed) n += snprintf(data + n, dn - n, imperialUnits(set.units) ? "%dkt " : "%dkm/h ", imperialUnits(set.units) ? (int)a.speed_kt : speedKmh(a.speed_kt));
   if (n) data[n - 1] = 0;                                            // drop the trailing space
 }
 
@@ -483,6 +483,7 @@ void Radar::layoutLabels() const {
   uint32_t key = 2166136261u;
   auto mixin = [&key](uint32_t v) { key = (key ^ v) * 16777619u; };
   mixin(now_ms); mixin((uint32_t)count); mixin((uint32_t)selected); mixin((uint32_t)(range_km * 16)); mixin(set.font);
+  mixin((uint32_t)set.units);
   mixin((set.labels ? 1u : 0) | (set.altitude ? 2u : 0) | (set.tag ? 4u : 0) | (set.tag_route ? 8u : 0) | (set.tag_type ? 16u : 0) |
         (set.tag_level ? 32u : 0) | (set.tag_speed ? 64u : 0) | (set.declutter ? 128u : 0) | (set.logos ? 256u : 0) | (set.card ? 512u : 0) |
         (set.clock && clock_min >= 0 ? 1024u : 0) | (alert[0] ? 2048u : 0) | (set.type_names ? 4096u : 0));
@@ -616,7 +617,8 @@ static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, float x, 
   c.text(a.label_x, a.label_y, a.callsign, 2, sel ? COL_SEL : label);
   if (set.altitude) {
     char fl[12];                                                     // room for any int, however odd the data
-    snprintf(fl, sizeof fl, "%03d", a.alt_ft / 100);
+    if (imperialUnits(set.units)) snprintf(fl, sizeof fl, "%03d", a.alt_ft / 100);
+    else snprintf(fl, sizeof fl, "%dm", altitudeMeters(a.alt_ft));
     c.text(a.label_x, a.label_y + h2 + 2, emerg ? a.squawk : fl, 1, emerg ? COL_EMERG : level);
   }
 }
@@ -639,7 +641,8 @@ static void drawCard(Canvas &c, const Settings &set, const Aircraft &a, bool at_
   } else c.textCentred(180, y + medium, line, 3, COL_ROUTE);
   snprintf(line, sizeof line, "%s  %s", a.callsign, typeShown(set, a.type));
   c.textCentred(180, y + medium + large, line, 2, COL_LABEL);
-  snprintf(line, sizeof line, "FL%03d %dkt %03d\xF8", a.alt_ft / 100, (int)a.speed_kt, (int)a.track_deg);
+  if (imperialUnits(set.units)) snprintf(line, sizeof line, "FL%03d %dkt %03d\xF8", a.alt_ft / 100, (int)a.speed_kt, (int)a.track_deg);
+  else snprintf(line, sizeof line, "%dm %dkm/h %03d\xF8", altitudeMeters(a.alt_ft), speedKmh(a.speed_kt), (int)a.track_deg);
   c.textCentred(180, y + medium + large + medium, line, 2, COL_LABEL);
 }
 
@@ -681,7 +684,8 @@ void Radar::draw(Canvas &c) const {
     c.line(CENTRE, CENTRE, CENTRE + sinf(t) * RADAR_RADIUS, CENTRE - cosf(t) * RADAR_RADIUS, COL_SWEEP);
   }
   char label[20];
-  snprintf(label, sizeof label, "%d km", (int)range_km);
+  if (imperialUnits(set.units)) snprintf(label, sizeof label, "%d mi", distanceMiles(range_km));
+  else snprintf(label, sizeof label, "%d km", (int)range_km);
   c.text((int)CENTRE + 5, (int)(CENTRE - RADAR_RADIUS) + 6, label, 1, COL_TEXT_DIM);
   c.text((int)CENTRE - 11, (int)(CENTRE - RADAR_RADIUS) + 6, "N", 1, COL_TEXT_DIM);
 

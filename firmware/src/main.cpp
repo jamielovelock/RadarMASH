@@ -1027,6 +1027,7 @@ static void applyConfig() {                         // caller holds the lock (or
   radar.pages = &pages;
   bool was_live = live_mode, moved = radar.home_lat != cfg.home_lat || radar.home_lon != cfg.home_lon;
   radar.set = cfg.set;
+  radar.set.units = cfg.units;
   radar.home_lat = cfg.home_lat; radar.home_lon = cfg.home_lon;
   radar.range_km = cfg.range_km;
   refresh_s = cfg.refresh_s; include_ground = cfg.include_ground; verify_certs = cfg.verify_certs;
