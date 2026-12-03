@@ -821,6 +821,20 @@ static void tryWifi(const wifi_config_t &c, bool remember) {
   esp_wifi_connect();
 }
 
+// Write details that have just worked to the device's store. The driver writes only what differs from the copy it has in
+// memory, and these are already there from being tried: saving them as they are reports success and stores nothing. So
+// put something else in memory first.
+static void rememberWifi(const wifi_config_t &c) {
+  wifi_config_t other = {}, copy = c;
+  strlcpy((char *)other.sta.ssid, "-", sizeof other.sta.ssid);
+  strlcpy((char *)other.sta.password, "not-a-password", sizeof other.sta.password);
+  other.sta.threshold.authmode = WIFI_AUTH_WPA3_PSK;
+  esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  esp_wifi_set_config(WIFI_IF_STA, &other);
+  esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+  esp_wifi_set_config(WIFI_IF_STA, &copy);
+}
+
 static bool savedWifi(char *ssid_out) {             // does the device already know a network?
   wifi_config_t wc = {};
   if (esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK || !wc.sta.ssid[0]) return false;
@@ -870,8 +884,7 @@ static void wifiTick(uint32_t now) {
   if (join_req.state == join_req.JOINING) {
     if (up) {
       join_req.state = join_req.JOINED;
-      esp_wifi_set_storage(WIFI_STORAGE_FLASH);                            // it works: now remember it
-      esp_wifi_set_config(WIFI_IF_STA, &join_req.wanted);
+      rememberWifi(join_req.wanted);                                       // it works: now remember it
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
     } else if (now - join_req.started > 20000) {
       join_req.state = join_req.FAILED;
