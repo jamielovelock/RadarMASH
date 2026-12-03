@@ -142,7 +142,7 @@ Named for Radar O'Reilly, who always heard the choppers first.
        curl -H 'Content-Type: application/octet-stream' --data-binary @radarmash-radar21en.bin http://YOUR-RADAR/api/ota
 
 3. **Join its hotspot.** The screen shows a network called `RadarMASH-xxxx`. Join it from a phone, pick your Wi-Fi and
-   enter the password. (If the page does not appear by itself, open `http://192.168.4.1`.)
+   enter the password. (If the page does not appear by itself, open `http://192.0.2.1`.)
 4. **Open the settings page** at the address the setup page gives you, or `http://radarmash.local`, and drag the map to
    where you are. Aircraft appear within a few seconds.
 5. **Live with it for a while.** It is still on trial: pull the plug and you are back on the original firmware.
