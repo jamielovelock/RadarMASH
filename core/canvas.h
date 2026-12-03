@@ -8,6 +8,7 @@
 // a band of rows [y0, y0+rows), so the device can draw a frame in strips without holding a whole framebuffer in RAM. The
 // simulator simply uses one band of 360 rows. Everything clips to the band.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 namespace rm {
@@ -18,11 +19,43 @@ constexpr float CENTRE = 179.5f;          // centre of the round screen in pixel
 typedef uint16_t Color;                   // RGB565, native byte order
 constexpr Color rgb(int r, int g, int b) { return (Color)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)); }
 
+// What is drawn where, so a frame need only redraw the parts of the screen that differ from the last one. The screen is
+// divided into cells. A first pass over the frame draws nothing: each shape mixes a checksum of itself into every cell it
+// might touch. A cell whose checksum is the same as last time would come out the same, so it can be left alone.
+constexpr int CELL_W = 20, CELL_H = 40, CELLS_X = SCREEN_W / CELL_W, CELLS_Y = SCREEN_H / CELL_H;
+
+static inline uint32_t mixIn(uint32_t h, uint32_t v) { return (((h << 13) | (h >> 19)) ^ v) * 0x9E3779B1u; }
+uint32_t mixFloat(uint32_t h, float v);
+uint32_t mixBytes(uint32_t h, const void *p, size_t n);
+
+struct CellPlan {
+  uint32_t now[CELLS_Y][CELLS_X], last[CELLS_Y][CELLS_X];
+  uint32_t dirty[CELLS_Y];                                      // a bit for each cell across, set if it has to be drawn
+  bool all = true;                                              // the next frame is drawn whole whatever the checksums say
+
+  void begin();                                                 // before the first pass
+  void touch(int x0, int y0, int x1, int y1, uint32_t h);       // a shape within these corners (inclusive)
+  void finish();                                                // after it: works out dirty
+  bool hits(int x0, int y0, int x1, int y1) const;              // does anything within these corners have to be drawn?
+};
+
 struct Canvas {
   uint16_t *px = nullptr;                 // SCREEN_W * rows pixels
   int y0 = 0, rows = 0;
+  CellPlan *record = nullptr;             // set for the first pass: note the shapes, draw nothing (px is not used)
+  const CellPlan *plan = nullptr;         // set when drawing only the cells that need it; the others are left as rubbish
 
   Canvas(uint16_t *buf, int band_y0, int band_rows) : px(buf), y0(band_y0), rows(band_rows) {}
+
+  // For the first pass over a frame; see CellPlan.
+  explicit Canvas(CellPlan &p) : y0(0), rows(SCREEN_H), record(&p) {}
+
+  // Every shape asks this first, with the corners it stays within (inclusive) and a checksum of all that decides how it
+  // looks. True if there is nothing to draw: it has been recorded instead, or it only touches cells that are unchanged.
+  bool skip(int x0, int top, int x1, int bottom, uint32_t h) const {
+    if (record) { record->touch(x0, top, x1, bottom, h); return true; }
+    return plan && !plan->hits(x0, top < y0 ? y0 : top, x1, bottom >= y0 + rows ? y0 + rows - 1 : bottom);
+  }
 
   bool hasRow(int y) const { return y >= y0 && y < y0 + rows; }
   uint16_t *row(int y) { return px + (y - y0) * SCREEN_W; }   // caller checks hasRow

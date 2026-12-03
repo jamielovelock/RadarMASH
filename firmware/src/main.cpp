@@ -92,10 +92,10 @@ static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total
 // Word-aligned: the checksum reads the strips a word at a time, and the SPI driver's DMA wants an aligned buffer.
 static uint16_t strips[2][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
 static uint16_t turned[SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));      // a block as the panel wants it (sender task only)
-struct StripJob { uint8_t buf; int16_t y0; bool last; };
+struct StripJob { uint8_t buf; int16_t y0; bool last; uint32_t drawn; };   // drawn: a bit for each cell that was
 static QueueHandle_t free_q, work_q;
-static volatile bool strips_out = false;                  // a frame is still being sent
-static uint32_t picture = 0;                              // running checksum of every frame sent, for the speed test
+static volatile uint32_t frames_out = 0, frames_sent = 0;  // handed to the sender, and finished by it: equal when it is idle
+static volatile uint32_t picture = 0;                     // running checksum of every frame sent, for the speed test
 
 // The panel is driven through the ESP-IDF SPI driver with DMA, which clocks a whole block out at the full 80 MHz. (The
 // Arduino SPI class feeds the hardware 64 bytes at a time and manages a little over half that.)
@@ -157,16 +157,23 @@ static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // colum
 // all 259 KB every time is what would limit the frame rate. The screen is divided into cells and a checksum of what each
 // one last showed is remembered; a cell is sent when its checksum changes. (Comparing against a full copy of the last
 // frame also works, but reading that copy back from PSRAM cost more than the sending it saved.)
-static const int CELL = 20;                               // cells are CELL wide and one strip tall
+// The drawing works the same way one step earlier (see CellPlan): cells whose shapes have not changed are not even drawn,
+// and are passed over here. Those that were drawn are still compared, as a shape can move without changing a pixel.
+static const int CELL = CELL_W;                           // cells are CELL wide and one strip tall
+static_assert(CELL_H == BAND_ROWS, "a cell is one strip tall");
 static uint32_t cell_sum[SCREEN_H / BAND_ROWS][SCREEN_W / CELL];
 static bool send_all = true;
+static CellPlan plan;                                     // the main loop's; the sender is told what it needs in each job
+static uint32_t perf_plan_us = 0, perf_drawn_cells = 0;
 static uint32_t perf_draw_us = 0, perf_wait_us = 0, perf_diff_us = 0, perf_send_us = 0, perf_sent_px = 0, perf_frames = 0;
 
-static void pushBand(const uint16_t *band, int y0) {
+static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   uint32_t t = micros();
   uint32_t *sums = cell_sum[y0 / BAND_ROWS];
   bool dirty[SCREEN_W / CELL];
   for (int cx = 0; cx < SCREEN_W / CELL; cx++) {
+    dirty[cx] = false;
+    if (!(drawn >> cx & 1)) continue;
     uint32_t h = 2166136261u;
     for (int y = 0; y < BAND_ROWS; y++) {
       const uint32_t *w = (const uint32_t *)(band + y * SCREEN_W + cx * CELL);   // CELL pixels are CELL / 2 words
@@ -192,11 +199,11 @@ static void senderTask(void *) {
   StripJob job;
   for (;;) {
     xQueueReceive(work_q, &job, portMAX_DELAY);
-    pushBand(strips[job.buf], job.y0);
+    pushBand(strips[job.buf], job.y0, job.drawn);
     xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
       for (auto &row : cell_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
-      strips_out = false;
+      frames_sent = frames_sent + 1;
       send_all = false;                                    // the whole screen has now been sent at least once
       // The loop feeds this task as fast as it can take it, so without a pause it would never stop running, the idle
       // task on this core would starve, and the watchdog would reset the device. Give way briefly once a frame.
@@ -211,9 +218,25 @@ static void setBacklight(int v) {                  // 0..1023. The pin is active
 }
 
 // Draw the radar as it now stands and hand it to the sender, strip by strip. The caller holds the radar lock.
+static void paint(Canvas &c) {
+  radar.draw(c);
+  if (!boot_note[0]) return;
+  int lines = 1 + (note2[0] ? 1 : 0) + (note3[0] ? 1 : 0), top = 300 - (lines - 1) * 22;
+  c.blendRect(0, top - 8, SCREEN_W, lines * 22 + 12, rgb(0, 14, 8), 225);
+  c.textCentred(180, top, boot_note, 2, rgb(255, 240, 80));
+  if (note2[0]) c.textCentred(180, top + 22, note2, 2, rgb(230, 230, 230));
+  if (note3[0]) c.textCentred(180, top + 44, note3, 2, rgb(230, 230, 230));
+}
+
 static void renderFrame() {
   radar.prepare();
-  strips_out = true;
+  uint32_t p = micros();
+  plan.begin();
+  Canvas notes(plan);
+  paint(notes);
+  plan.finish();
+  perf_plan_us += micros() - p;
+  frames_out = frames_out + 1;
   for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
     uint8_t buf;
     uint32_t w = micros();
@@ -221,16 +244,12 @@ static void renderFrame() {
     perf_wait_us += micros() - w;
     uint32_t t = micros();
     Canvas c(strips[buf], y0, BAND_ROWS);
-    radar.draw(c);
-    if (boot_note[0]) {
-      int lines = 1 + (note2[0] ? 1 : 0) + (note3[0] ? 1 : 0), top = 300 - (lines - 1) * 22;
-      c.blendRect(0, top - 8, SCREEN_W, lines * 22 + 12, rgb(0, 14, 8), 225);
-      c.textCentred(180, top, boot_note, 2, rgb(255, 240, 80));
-      if (note2[0]) c.textCentred(180, top + 22, note2, 2, rgb(230, 230, 230));
-      if (note3[0]) c.textCentred(180, top + 44, note3, 2, rgb(230, 230, 230));
-    }
+    c.plan = &plan;
+    const uint32_t drawn = plan.dirty[y0 / BAND_ROWS];
+    if (drawn) paint(c);
+    perf_drawn_cells += __builtin_popcount(drawn);
     perf_draw_us += micros() - t;
-    StripJob job{buf, (int16_t)y0, y0 + BAND_ROWS >= SCREEN_H};
+    StripJob job{buf, (int16_t)y0, y0 + BAND_ROWS >= SCREEN_H, drawn};
     xQueueSend(work_q, &job, portMAX_DELAY);
   }
   frames++; perf_frames++;
@@ -1123,9 +1142,9 @@ static void hBench() {
   uint32_t start = 0;
   for (int i = -2; i < n; i++) {                           // two frames to settle, then the ones that count
     if (i == 0) {
-      while (strips_out) delay(1);
+      while (frames_sent != frames_out) delay(1);
       picture = 2166136261u;
-      perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_frames = 0;
+      perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_frames = perf_plan_us = perf_drawn_cells = 0;
       start = micros();
     }
     uint32_t t = 100000 + (i + 2) * 33;
@@ -1141,10 +1160,11 @@ static void hBench() {
     renderFrame();
     esp_task_wdt_reset();
   }
-  while (strips_out) delay(1);
+  while (frames_sent != frames_out) delay(1);
   uint32_t wall = micros() - start;
   String j = String("{\"frames\":") + String(n) + ",\"frame_us\":" + String(wall / n) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
-             ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"sent_px\":" + String(perf_sent_px / n) + ",\"picture\":\"" + String(picture, HEX) + "\"}";
+             ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) + ",\"drawn_cells\":" + String(perf_drawn_cells / n) +
+             ",\"sent_px\":" + String(perf_sent_px / n) + ",\"picture\":\"" + String(picture, HEX) + "\"}";
   radar = *kept;
   heap_caps_free(mem);
   server.send(200, "application/json", j);

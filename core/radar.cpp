@@ -190,6 +190,7 @@ void Radar::longPress() {
 // This runs for every pixel of every frame, and the device has no fast square root or division, so it only does the
 // expensive sums where they are needed: the square root near a ring, the angle on the half of the scope behind the sweep.
 static void drawScope(Canvas &c, const Settings &set, float sweep_deg, const MapImage *map) {
+  if (c.record) { c.record->all = true; return; }                  // no attempt to tell what changed: draw it all
   const int bright = set.map_brightness > 100 ? 100 : set.map_brightness;
   const float outer2 = (RADAR_RADIUS + 1.0f) * (RADAR_RADIUS + 1.0f);
   float ring_r[3], ring_lo2[3], ring_hi2[3];
@@ -262,58 +263,98 @@ void Radar::prepare() {
   cache->key = k; cache->valid = true;
 }
 
-// Brightness the sweep trail adds, by how far behind the sweep a pixel is: 1024 steps round the circle.
-static const uint8_t *trailTable() {
-  static uint8_t table[1024];
+// What the sweep trail adds to a pixel, by how far behind the sweep it is in 1024ths of a circle. The last part of the
+// trail is too faint to change a pixel at all, so the table, and the work, stops where it stops showing.
+// The three colours are spread out over 32 bits with a spare bit above each, so one addition does all three and any that
+// went over the top can be seen at a glance.
+static const uint32_t SPREAD = 0x07E0F81F;
+static const int TRAIL_STEPS = 233;
+static const float TRAIL_SHOWS_DEG = 83.0f;                // a little over TRAIL_STEPS, as the kept bearings are not exact
+static const uint32_t *trailTable() {
+  static uint32_t table[TRAIL_STEPS];
   static bool done = false;
   if (!done) {
-    for (int i = 0; i < 1024; i++) {
-      float behind = i * 360.0f / 1024.0f;
-      float t = behind < TRAIL_DEG ? 1.0f - behind / TRAIL_DEG : 0.0f;
-      table[i] = (uint8_t)(t * t * 120.0f);
+    for (int i = 0; i < TRAIL_STEPS; i++) {
+      float t = 1.0f - i * 360.0f / 1024.0f / TRAIL_DEG;
+      uint32_t v = (uint8_t)(t * t * 120.0f);
+      table[i] = (v / 80) << 11 | (v / 4) << 21 | v * 9 / 160;        // the scope's green tint
     }
     done = true;
   }
   return table;
 }
 
-// The fast way to draw the background: copy the kept picture and add the sweep trail with whole-number sums only.
-static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, float sweep_deg) {
-  const uint8_t *trail = trailTable();
-  const uint16_t sweep16 = (uint16_t)(int)(sweep_deg * (65536.0f / 360.0f));
-  const float outer2 = (RADAR_RADIUS + 1.0f) * (RADAR_RADIUS + 1.0f);
-  // unit vectors along the sweep (b) and along the far end of its trail (a)
-  const float b_rad = sweep_deg * PI_F / 180.0f, a_rad = (sweep_deg - TRAIL_DEG) * PI_F / 180.0f;
-  const float b_x = sinf(b_rad), b_y = -cosf(b_rad), a_x = sinf(a_rad), a_y = -cosf(a_rad);
-  for (int y = c.y0; y < c.y0 + c.rows; y++) {
-    uint16_t *row = c.row(y);
-    memcpy(row, cache.bg + y * SCREEN_W, SCREEN_W * sizeof(uint16_t));
-    if (!sweep) continue;
+// Which columns of row y the sweep trail may touch: the part inside the glass and inside the trail's wedge. The wedge is
+// where two straight edges both hold, and along one row each edge is a single cut-off in x.
+struct Wedge {
+  float b_x, b_y, a_x, a_y;                                // unit vectors along the sweep (b) and the far end of its trail (a)
+  explicit Wedge(float sweep_deg) {
+    const float b = sweep_deg * PI_F / 180.0f, a = (sweep_deg - TRAIL_SHOWS_DEG) * PI_F / 180.0f;
+    b_x = sinf(b); b_y = -cosf(b); a_x = sinf(a); a_y = -cosf(a);
+  }
+  bool span(int y, int &x0, int &x1) const {
+    const float outer2 = (RADAR_RADIUS + 1.0f) * (RADAR_RADIUS + 1.0f);
     float dy = y - CENTRE, half2 = outer2 - dy * dy;
-    if (half2 <= 0) continue;
-    float half = sqrtf(half2);                                     // only the part of this row inside the glass...
-    float lo = -half, hi = half;                                   // ...as offsets from the centre column
-    // ...and inside the trail's wedge. The wedge is where two straight edges both hold, and along one row each edge
-    // is a single cut-off in x. So most of the row is skipped without looking at it.
-    bool none = false;
+    if (half2 <= 0) return false;
+    float half = sqrtf(half2), lo = -half, hi = half;
     for (int e = 0; e < 2; e++) {
       float k = e ? -a_y : b_y, m = e ? -a_x * dy : b_x * dy;      // the edge is k * dx >= m
       if (k > 1e-4f) { float v = m / k; if (v > lo) lo = v; }
       else if (k < -1e-4f) { float v = m / k; if (v < hi) hi = v; }
-      else if (m > 0) none = true;
+      else if (m > 0) return false;
     }
-    if (none || lo > hi) continue;
-    int x0 = (int)(CENTRE + lo) - 1, x1 = (int)(CENTRE + hi) + 2;   // a pixel of slack; the table below has the last word
+    if (lo > hi) return false;
+    x0 = (int)(CENTRE + lo) - 1; x1 = (int)(CENTRE + hi) + 2;      // a pixel of slack; the table has the last word
     if (x0 < 0) x0 = 0;
     if (x1 > SCREEN_W - 1) x1 = SCREEN_W - 1;
+    return true;
+  }
+};
+
+static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float sweep_deg) {
+  p.touch(0, 0, SCREEN_W - 1, SCREEN_H - 1, mixIn(20, cache.key));
+  if (!sweep) return;
+  const Wedge wedge(sweep_deg);
+  const uint32_t h = mixFloat(21, sweep_deg);
+  for (int top = 0; top < SCREEN_H; top += CELL_H) {
+    int lo = SCREEN_W, hi = -1, x0, x1;
+    for (int y = top; y < top + CELL_H; y++)
+      if (wedge.span(y, x0, x1)) { if (x0 < lo) lo = x0; if (x1 > hi) hi = x1; }
+    if (lo <= hi) p.touch(lo, top, hi, top, h);
+  }
+}
+
+// The fast way to draw the background: copy the kept picture and add the sweep trail with whole-number sums only.
+static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, float sweep_deg) {
+  if (c.record) { recordScope(*c.record, cache, sweep, sweep_deg); return; }
+  const uint32_t *trail = trailTable();
+  const uint16_t sweep16 = (uint16_t)(int)(sweep_deg * (65536.0f / 360.0f));
+  const Wedge wedge(sweep_deg);
+  for (int y = c.y0; y < c.y0 + c.rows; y++) {
+    uint16_t *row = c.row(y);
+    const uint16_t *bg = cache.bg + y * SCREEN_W;
+    const uint32_t need = c.plan ? c.plan->dirty[y / CELL_H] : (1u << CELLS_X) - 1;
+    for (int cx = 0; cx < CELLS_X;) {                              // copy each run of cells that need drawing
+      if (!(need >> cx & 1)) { cx++; continue; }
+      int end = cx + 1;
+      while (end < CELLS_X && (need >> end & 1)) end++;
+      memcpy(row + cx * CELL_W, bg + cx * CELL_W, (size_t)(end - cx) * CELL_W * sizeof(uint16_t));
+      cx = end;
+    }
+    int x0, x1;
+    if (!sweep || !need || !wedge.span(y, x0, x1)) continue;
     const uint16_t *bearing = cache.bearing + y * SCREEN_W;
     for (int x = x0; x <= x1; x++) {
-      uint16_t p = row[x];
-      if (!p) continue;                                            // outside the glass (inside is never pure black)
-      int v = trail[(uint16_t)(sweep16 - bearing[x]) >> 6];
-      if (!v) continue;
-      int r = (p >> 11) + v / 80, g = ((p >> 5) & 63) + v / 4, b = (p & 31) + v * 9 / 160;   // the scope's green tint
-      row[x] = (uint16_t)(((r > 31 ? 31 : r) << 11) | ((g > 63 ? 63 : g) << 5) | (b > 31 ? 31 : b));
+      unsigned behind = (uint16_t)(sweep16 - bearing[x]) >> 6;
+      uint32_t p = row[x];
+      if (behind >= (unsigned)TRAIL_STEPS || !p) continue;         // pure black is outside the glass
+      p = ((p | p << 16) & SPREAD) + trail[behind];
+      if (uint32_t over = p & 0x08010020u) {                       // a colour went over the top: hold it at full
+        uint32_t g = over & 0x08000000u, rb = over & 0x00010020u;
+        p |= (g - (g >> 6)) | (rb - (rb >> 5));
+      }
+      p &= SPREAD;
+      row[x] = (uint16_t)(p | p >> 16);
     }
   }
 }
@@ -390,6 +431,8 @@ static void drawTris(Canvas &c, const Tri *t, int n, float x, float y, float tra
   int ix = (int)lroundf(x) - ICON / 2, iy = (int)lroundf(y) - ICON / 2;
   if (iy >= c.y0 + c.rows || iy + ICON <= c.y0) return;   // not in this strip
   uint8_t heading = (uint8_t)(((int)lroundf(track_deg / 2.0f) % 180 + 180) % 180);
+  uint32_t sum = mixIn(mixIn(mixIn(22, (uint32_t)(uintptr_t)t), (uint32_t)size << 24 | (uint32_t)heading << 16 | col), (uint32_t)iy << 16 ^ (uint32_t)ix);
+  if (c.skip(ix, iy, ix + ICON - 1, iy + ICON - 1, sum)) return;
   IconMask *m = nullptr, *oldest = &icon_masks[0];
   for (IconMask &e : icon_masks) {
     if (e.tris == t && e.size == (uint8_t)size && e.heading == heading) { m = &e; break; }
@@ -561,6 +604,7 @@ void Radar::layoutLabels() const {
 
 // Small box beside the highlighted aircraft: callsign, then whichever extra lines the settings ask for.
 static void drawLogo(Canvas &c, const Logo &l, int x, int y) {
+  if (c.skip(x, y, x + LOGO_SIZE - 1, y + LOGO_SIZE - 1, c.record ? mixBytes(mixIn(mixIn(23, (uint32_t)x), (uint32_t)y), &l, sizeof l) : 0)) return;
   for (int ly = 0; ly < LOGO_SIZE; ly++) {
     if (!c.hasRow(y + ly)) continue;
     const uint16_t *px = l.px + ly * LOGO_SIZE;
