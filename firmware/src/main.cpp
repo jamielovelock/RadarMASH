@@ -174,11 +174,7 @@ HOT static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   for (int cx = 0; cx < SCREEN_W / CELL; cx++) {
     dirty[cx] = false;
     if (!(drawn >> cx & 1)) continue;
-    uint32_t h = 2166136261u;
-    for (int y = 0; y < BAND_ROWS; y++) {
-      const uint32_t *w = (const uint32_t *)(band + y * SCREEN_W + cx * CELL);   // CELL pixels are CELL / 2 words
-      for (int i = 0; i < CELL / 2; i++) h = (h ^ w[i]) * 0x9E3779B1u;
-    }
+    const uint32_t h = cellSum(band, cx);
     dirty[cx] = send_all || h != sums[cx];
     sums[cx] = h;
   }

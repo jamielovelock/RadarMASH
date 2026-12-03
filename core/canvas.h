@@ -35,6 +35,8 @@ constexpr int CELL_W = 20, CELL_H = 40, CELLS_X = SCREEN_W / CELL_W, CELLS_Y = S
 static inline uint32_t mixIn(uint32_t h, uint32_t v) { return (((h << 13) | (h >> 19)) ^ v) * 0x9E3779B1u; }
 uint32_t mixFloat(uint32_t h, float v);
 uint32_t mixBytes(uint32_t h, const void *p, size_t n);
+// A checksum of the pixels of one cell, in a strip a cell tall: has what it shows changed?
+uint32_t cellSum(const uint16_t *strip, int cx);
 
 struct CellPlan {
   uint32_t now[CELLS_Y][CELLS_X], last[CELLS_Y][CELLS_X];

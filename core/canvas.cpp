@@ -30,6 +30,14 @@ HOT uint32_t mixBytes(uint32_t h, const void *p, size_t n) {
   for (; n; n--) h = mixIn(h, *b++);
   return h;
 }
+HOT uint32_t cellSum(const uint16_t *strip, int cx) {
+  uint32_t h = 2166136261u;
+  for (int y = 0; y < CELL_H; y++) {
+    const uint32_t *w = (const uint32_t *)(strip + y * SCREEN_W + cx * CELL_W);   // CELL_W pixels are CELL_W / 2 words
+    for (int i = 0; i < CELL_W / 2; i++) { h = (h ^ w[i]) * 0x9E3779B1u; h ^= h >> 15; }   // without the shift, changes to high bits can cancel out
+  }
+  return h;
+}
 static uint32_t shape(uint32_t kind, Color c, int alpha, float a, float b, float d, float e = 0, float f = 0, float g = 0) {
   uint32_t h = mixIn(mixIn(kind, c), (uint32_t)alpha);
   return mixFloat(mixFloat(mixFloat(mixFloat(mixFloat(mixFloat(h, a), b), d), e), f), g);

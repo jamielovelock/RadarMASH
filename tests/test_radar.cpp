@@ -541,6 +541,8 @@ namespace {
 struct Screen {
   Pixels shown = Pixels((size_t)SCREEN_W * SCREEN_H, 0xDEAD), strip[2];
   std::unique_ptr<CellPlan> plan{new CellPlan()};
+  uint32_t sums[CELLS_Y][CELLS_X] = {};
+  bool first = true;
   int turn = 0, drawn = 0;
   void frame(Radar &r) {
     r.prepare();
@@ -558,13 +560,27 @@ struct Screen {
       for (int cx = 0; cx < CELLS_X; cx++) {
         if (!(plan->dirty[cy] >> cx & 1)) continue;
         drawn++;
+        uint32_t h = cellSum(s.data(), cx);                // sent only if its checksum changed, as on the device
+        if (!first && h == sums[cy][cx]) continue;
+        sums[cy][cx] = h;
         for (int y = 0; y < CELL_H; y++)
           memcpy(&shown[(size_t)(cy * CELL_H + y) * SCREEN_W + cx * CELL_W], &s[(size_t)y * SCREEN_W + cx * CELL_W], CELL_W * 2);
       }
     }
+    first = false;
   }
 };
 }  // namespace
+
+TEST(changes_to_high_bits_do_not_cancel_out) {
+  Pixels s((size_t)SCREEN_W * CELL_H, 0x3242);
+  const uint32_t before = cellSum(s.data(), 3);
+  for (int a = 1; a < CELL_H; a++) {                      // two pixels a shade or the top bit different
+    Pixels p = s;
+    p[3 * CELL_W + 1] ^= 0x8000; p[(size_t)a * SCREEN_W + 3 * CELL_W + 1] ^= 0x8000;
+    CHECK(cellSum(p.data(), 3) != before);
+  }
+}
 
 TEST(drawing_only_what_changed_gives_the_same_picture) {
   std::unique_ptr<ScopeCache> cache(new ScopeCache());
