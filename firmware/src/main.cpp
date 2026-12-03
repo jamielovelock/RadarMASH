@@ -792,6 +792,10 @@ static void feedTask(void *) {
 }
 
 // ---- Wi-Fi ----
+// The hotspot's own address. Not the usual 192.168.4.1: Android can take a private address in answer to its sign-in check
+// to mean "no internet", and then the setup page never pops up. 192.0.2.0/24 is reserved for documentation (RFC 5737), so
+// it does not count as private there and is nobody's real address either.
+#define AP_IP "192.0.2.1"
 static DNSServer dns;
 static bool portal = false, mdns_up = false;
 static char ap_name[24] = "RadarMASH-setup";
@@ -827,13 +831,16 @@ static bool savedWifi(char *ssid_out) {             // does the device already k
 static void startPortal() {
   if (portal) return;
   WiFi.mode(WIFI_AP_STA);
+  IPAddress ap_ip;
+  ap_ip.fromString(AP_IP);
+  WiFi.softAPConfig(ap_ip, ap_ip, IPAddress(255, 255, 255, 0));
   WiFi.softAP(ap_name);                             // open, so it can be joined from any phone; see viaSetupAp()
   delay(100);
   dns.start(53, "*", WiFi.softAPIP());              // every name resolves here, which makes phones pop the page up
   portal = true;
   snprintf(boot_note, sizeof boot_note, "Wi-Fi setup");
   snprintf(note2, sizeof note2, "join %s", ap_name);
-  snprintf(note3, sizeof note3, "then open 192.168.4.1");
+  snprintf(note3, sizeof note3, "then open " AP_IP);
 }
 static void stopPortal() {
   if (!portal) return;
@@ -1329,12 +1336,12 @@ void setup() {
   // Anything arriving over the open setup hotspot is sent to the Wi-Fi page; only that page's own calls get through.
   server.addMiddleware([](WebServer &s, Middleware::Callback next) -> bool {
     if (!viaSetupAp() || s.uri() == "/wifi" || s.uri().startsWith("/api/wifi")) return next();
-    s.sendHeader("Location", "http://192.168.4.1/wifi");
+    s.sendHeader("Location", "http://" AP_IP "/wifi");
     s.send(302, "text/plain", "");
     return true;
   });
   server.onNotFound([]() {
-    if (viaSetupAp()) { server.sendHeader("Location", "http://192.168.4.1/wifi"); server.send(302, "text/plain", ""); }
+    if (viaSetupAp()) { server.sendHeader("Location", "http://" AP_IP "/wifi"); server.send(302, "text/plain", ""); }
     else server.send(404, "text/plain", "not found");
   });
   // With a control key set, only looking is free (the pages themselves and the status); everything that changes
