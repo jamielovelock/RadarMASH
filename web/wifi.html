@@ -59,6 +59,7 @@ async function watch() {
     if (s.state === 'joining') { say('Joining ' + s.ssid + '…'); setTimeout(watch, 1500); return; }
     $('#join').disabled = false;
     if (s.state === 'joined') say('Joined ' + s.ssid + '. The radar is now at http://' + s.ip + '/ (or http://radarmash.local/). Put this phone or computer back on that network to reach it.', 'good');
+    else if (s.state === 'save_failed') say('Joined ' + s.ssid + ', but the Wi-Fi settings could not be saved. They may not survive a restart; try again.', 'bad');
     else if (s.state === 'failed') say('Could not join ' + s.ssid + '. Check the password and try again.' + (s.kept ? ' The radar has gone back to ' + s.kept + '.' : ''), 'bad');
   } catch (e) { setTimeout(watch, 2000); }   // the radar changes channel while joining, which can drop this page for a moment
 }

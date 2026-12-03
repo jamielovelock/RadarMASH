@@ -798,7 +798,7 @@ static char ap_name[24] = "RadarMASH-setup";
 static uint32_t wifi_ok_since = 0, wifi_lost_since = 0, wifi_retry_ms = 0, portal_hold_until = 0;
 static int scan_wait = 0;
 static struct {
-  enum State { IDLE, JOINING, JOINED, FAILED } state = IDLE;
+  enum State { IDLE, JOINING, JOINED, FAILED, SAVE_FAILED } state = IDLE;
   char ssid[33] = "", kept[33] = "";
   uint32_t started = 0;
   wifi_config_t old, wanted;                        // what to go back to if the new details do not work, and the new details
@@ -862,10 +862,21 @@ static void wifiTick(uint32_t now) {
   }
   if (join_req.state == join_req.JOINING) {
     if (up) {
-      join_req.state = join_req.JOINED;
-      esp_wifi_set_storage(WIFI_STORAGE_FLASH);                            // it works: now remember it
-      esp_wifi_set_config(WIFI_IF_STA, &join_req.wanted);
+      wifi_config_t saved = {};
+      bool stored = esp_wifi_set_storage(WIFI_STORAGE_FLASH) == ESP_OK &&
+                    esp_wifi_set_config(WIFI_IF_STA, &join_req.wanted) == ESP_OK &&
+                    esp_wifi_get_config(WIFI_IF_STA, &saved) == ESP_OK &&
+                    memcmp(saved.sta.ssid, join_req.wanted.sta.ssid, sizeof saved.sta.ssid) == 0 &&
+                    memcmp(saved.sta.password, join_req.wanted.sta.password, sizeof saved.sta.password) == 0;
+      memset(&saved, 0, sizeof saved);
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
+      if (stored) join_req.state = join_req.JOINED;
+      else {
+        join_req.state = join_req.SAVE_FAILED;
+        if (join_req.had_old) tryWifi(join_req.old, true);
+        else { esp_wifi_disconnect(); esp_wifi_set_storage(WIFI_STORAGE_FLASH); }
+        wifi_retry_ms = now;
+      }
     } else if (now - join_req.started > 20000) {
       join_req.state = join_req.FAILED;
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
@@ -937,7 +948,7 @@ static void hWifiJoin() {
   tryWifi(join_req.wanted, false);                                         // from memory only, until it has worked
 }
 static void hWifiStatus() {
-  static const char *names[] = {"idle", "joining", "joined", "failed"};
+  static const char *names[] = {"idle", "joining", "joined", "failed", "save_failed"};
   char a[80], b[80];
   jsonEscape(join_req.ssid, a, sizeof a); jsonEscape(join_req.kept, b, sizeof b);
   server.send(200, "application/json", String("{\"state\":\"") + names[join_req.state] + "\",\"ssid\":\"" + a + "\",\"ip\":\"" + WiFi.localIP().toString() +
@@ -1286,6 +1297,7 @@ void setup() {
   pinMode(PIN_BTN, INPUT_PULLUP);
 
   WiFi.mode(WIFI_STA);
+  esp_wifi_set_storage(WIFI_STORAGE_FLASH);                 // read saved credentials from flash on every boot
   WiFi.setHostname("radarmash");
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
