@@ -22,27 +22,97 @@ static inline Color mix(Color d, Color c, int a) {
 static inline int clampInt(float v, int lo, int hi) { return !(v > lo) ? lo : v > hi ? hi : (int)v; }
 static inline bool finite4(float a, float b, float c, float d) { return isfinite(a) && isfinite(b) && isfinite(c) && isfinite(d); }
 
+// ---- cells ----
+uint32_t mixFloat(uint32_t h, float v) { uint32_t u; memcpy(&u, &v, sizeof u); return mixIn(h, u); }
+HOT uint32_t mixBytes(uint32_t h, const void *p, size_t n) {
+  const uint8_t *b = (const uint8_t *)p;
+  for (; n >= 4; n -= 4, b += 4) { uint32_t w; memcpy(&w, b, 4); h = mixIn(h, w); }
+  for (; n; n--) h = mixIn(h, *b++);
+  return h;
+}
+HOT uint32_t sliceSum(const uint16_t *strip, int sx) {
+  uint32_t h = 2166136261u;
+  const uint32_t *w = (const uint32_t *)(strip + sx * SLICE_W);      // SLICE_W pixels are two words
+  for (int y = 0; y < CELL_H; y++, w += SCREEN_W / 2) {
+    h = (h ^ w[0]) * 0x9E3779B1u; h ^= h >> 15;                      // without the shift, changes to high bits can cancel out
+    h = (h ^ w[1]) * 0x9E3779B1u; h ^= h >> 15;
+  }
+  return h;
+}
+HOT int changedSpans(const uint16_t *strip, uint32_t drawn, uint32_t *sums, bool all, Span *out) {
+  int n = 0, last = -1;                                              // last: the latest changed slice, if a span may still grow from it
+  for (int cx = 0; cx < CELLS_X; cx++) {
+    if (!(drawn >> cx & 1)) { last = -1; continue; }                 // rubbish in the strip here: a span may not cross it
+    for (int sx = cx * SLICES_PER_CELL; sx < (cx + 1) * SLICES_PER_CELL; sx++) {
+      const uint32_t h = sliceSum(strip, sx);
+      if (!all && h == sums[sx]) continue;
+      sums[sx] = h;
+      if (last < 0 || sx - last > SPAN_GAP + 1) out[n++].x0 = (int16_t)(sx * SLICE_W);
+      out[n - 1].x1 = (int16_t)((sx + 1) * SLICE_W - 1);
+      last = sx;
+    }
+  }
+  return n;
+}
+static uint32_t shape(uint32_t kind, Color c, int alpha, float a, float b, float d, float e = 0, float f = 0, float g = 0) {
+  uint32_t h = mixIn(mixIn(kind, c), (uint32_t)alpha);
+  return mixFloat(mixFloat(mixFloat(mixFloat(mixFloat(mixFloat(h, a), b), d), e), f), g);
+}
+
+void CellPlan::begin() { memset(now, 0, sizeof now); }
+
+HOT void CellPlan::touch(int x0, int y0, int x1, int y1, uint32_t h) {
+  if (x1 < 0 || y1 < 0 || x0 >= SCREEN_W || y0 >= SCREEN_H) return;
+  const int cx0 = x0 < 0 ? 0 : x0 / CELL_W, cx1 = x1 >= SCREEN_W ? CELLS_X - 1 : x1 / CELL_W;
+  const int cy0 = y0 < 0 ? 0 : y0 / CELL_H, cy1 = y1 >= SCREEN_H ? CELLS_Y - 1 : y1 / CELL_H;
+  for (int cy = cy0; cy <= cy1; cy++)
+    for (int cx = cx0; cx <= cx1; cx++) now[cy][cx] = mixIn(now[cy][cx], h);
+}
+
+void CellPlan::finish() {
+  for (int cy = 0; cy < CELLS_Y; cy++) {
+    dirty[cy] = 0;
+    for (int cx = 0; cx < CELLS_X; cx++) if (all || now[cy][cx] != last[cy][cx]) dirty[cy] |= 1u << cx;
+  }
+  memcpy(last, now, sizeof last);
+  all = false;
+}
+
+HOT bool CellPlan::hits(int x0, int y0, int x1, int y1) const {
+  if (x1 < 0 || y1 < 0 || x0 >= SCREEN_W || y0 >= SCREEN_H || y1 < y0 || x1 < x0) return false;
+  const int cx0 = x0 < 0 ? 0 : x0 / CELL_W, cx1 = x1 >= SCREEN_W ? CELLS_X - 1 : x1 / CELL_W;
+  const int cy0 = y0 < 0 ? 0 : y0 / CELL_H, cy1 = y1 >= SCREEN_H ? CELLS_Y - 1 : y1 / CELL_H;
+  const uint32_t across = (2u << cx1) - (1u << cx0);
+  for (int cy = cy0; cy <= cy1; cy++) if (dirty[cy] & across) return true;
+  return false;
+}
+
+// ---- shapes ----
 void Canvas::pixel(int x, int y, Color c) {
+  if (record) { skip(x, y, x, y, mixIn(1, c)); return; }
   if (x < 0 || x >= SCREEN_W || !hasRow(y)) return;
   row(y)[x] = c;
 }
 
-void Canvas::blend(int x, int y, Color c, int alpha) {
+HOT void Canvas::blend(int x, int y, Color c, int alpha) {
+  if (record) { if (alpha > 0) skip(x, y, x, y, mixIn(mixIn(2, c), (uint32_t)alpha)); return; }
   if (alpha <= 0 || x < 0 || x >= SCREEN_W || !hasRow(y)) return;
   uint16_t *p = row(y) + x;
   *p = alpha >= 255 ? c : mix(*p, c, alpha);
 }
 
 void Canvas::fill(Color c) {
+  if (skip(0, y0, SCREEN_W - 1, y0 + rows - 1, mixIn(3, c))) return;
   for (int i = 0; i < SCREEN_W * rows; i++) px[i] = c;
 }
 
 void Canvas::rect(int x, int y, int w, int h, Color c) { blendRect(x, y, w, h, c, 255); }
 
-void Canvas::blendRect(int x, int y, int w, int h, Color c, int alpha) {
+HOT void Canvas::blendRect(int x, int y, int w, int h, Color c, int alpha) {
   long long xe = (long long)x + w, ye = (long long)y + h;        // 64-bit: x + w may not fit in an int
   int x1 = x < 0 ? 0 : x, x2 = xe > SCREEN_W ? SCREEN_W : (int)xe;
   int y1 = y < y0 ? y0 : y, y2 = ye > y0 + rows ? y0 + rows : (int)ye;
+  if (x1 >= x2 || y1 >= y2 || skip(x1, y1, x2 - 1, y2 - 1, record ? shape(4, c, alpha, x1, y1, x2, y2) : 0)) return;
   for (int yy = y1; yy < y2; yy++) {
     uint16_t *r = row(yy);
     if (alpha >= 255) for (int xx = x1; xx < x2; xx++) r[xx] = c;
@@ -51,12 +121,26 @@ void Canvas::blendRect(int x, int y, int w, int h, Color c, int alpha) {
 }
 
 // Xiaolin Wu style: walk the major axis and split coverage between the two nearest pixels on the minor axis.
-void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha) {
+HOT void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha) {
   if (!finite4(xa, ya, xb, yb)) return;
   float lo = ya < yb ? ya : yb, hi = ya < yb ? yb : ya;
   // Wholly outside this band. The margin covers the half pixel the ends are rounded out by, plus the second row
   // each step blends into.
   if (hi < y0 - 2 || lo > y0 + rows + 1) return;
+  if (record || plan) {
+    const uint32_t h = record ? shape(5, c, alpha, xa, ya, xb, yb) : 0;
+    const float dx = xb - xa, dy = yb - ya, len = fmaxf(fabsf(dx), fabsf(dy));
+    // A long line is noted piece by piece, or a slanting one would claim the whole rectangle it crosses.
+    const int n = len < CELL_W ? 1 : len > 2 * SCREEN_W ? 0 : (int)(len / CELL_W) + 1;
+    bool nothing = true;
+    for (int i = 0; i < n || (n == 0 && i == 0); i++) {
+      float f0 = n ? (float)i / n : 0, f1 = n ? (float)(i + 1) / n : 1;
+      float px0 = xa + dx * f0, px1 = xa + dx * f1, py0 = ya + dy * f0, py1 = ya + dy * f1;
+      if (!skip(clampInt(fminf(px0, px1) - 2, -9, SCREEN_W + 9), clampInt(fminf(py0, py1) - 2, -9, SCREEN_H + 9),
+                clampInt(fmaxf(px0, px1) + 3, -9, SCREEN_W + 9), clampInt(fmaxf(py0, py1) + 3, -9, SCREEN_H + 9), h)) { nothing = false; break; }
+    }
+    if (nothing) return;
+  }
   bool steep = fabsf(yb - ya) > fabsf(xb - xa);
   if (steep) { float t = xa; xa = ya; ya = t; t = xb; xb = yb; yb = t; }
   if (xa > xb) { float t = xa; xa = xb; xb = t; t = ya; ya = yb; yb = t; }
@@ -76,6 +160,8 @@ void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha) {
 
 void Canvas::ring(float cx, float cy, float r, Color c) {
   if (!finite4(cx, cy, r, 0)) return;
+  if (skip(clampInt(cx - r - 2, -9, SCREEN_W + 9), clampInt(cy - r - 2, -9, SCREEN_H + 9), clampInt(cx + r + 3, -9, SCREEN_W + 9), clampInt(cy + r + 3, -9, SCREEN_H + 9),
+           record ? shape(6, c, 255, cx, cy, r) : 0)) return;
   int ya = clampInt(floorf(cy - r - 1), y0, y0 + rows), yb = clampInt(ceilf(cy + r + 1), y0 - 1, y0 + rows - 1);
   for (int y = ya; y <= yb; y++) {
     float dy = y - cy, h2 = (r + 1) * (r + 1) - dy * dy;
@@ -89,8 +175,10 @@ void Canvas::ring(float cx, float cy, float r, Color c) {
   }
 }
 
-void Canvas::disc(float cx, float cy, float r, Color c) {
+HOT void Canvas::disc(float cx, float cy, float r, Color c) {
   if (!finite4(cx, cy, r, 0)) return;
+  if (skip(clampInt(cx - r - 2, -9, SCREEN_W + 9), clampInt(cy - r - 2, -9, SCREEN_H + 9), clampInt(cx + r + 3, -9, SCREEN_W + 9), clampInt(cy + r + 3, -9, SCREEN_H + 9),
+           record ? shape(7, c, 255, cx, cy, r) : 0)) return;
   int ya = clampInt(floorf(cy - r - 1), y0, y0 + rows), yb = clampInt(ceilf(cy + r + 1), y0 - 1, y0 + rows - 1);
   int xa = clampInt(floorf(cx - r - 1), 0, SCREEN_W), xb = clampInt(ceilf(cx + r + 1), -1, SCREEN_W - 1);
   for (int y = ya; y <= yb; y++)
@@ -104,6 +192,8 @@ void Canvas::triangle(float ax, float ay, float bx, float by, float cx, float cy
   float minx = fminf(ax, fminf(bx, cx)), maxx = fmaxf(ax, fmaxf(bx, cx));
   float miny = fminf(ay, fminf(by, cy)), maxy = fmaxf(ay, fmaxf(by, cy));
   if (!finite4(minx, maxx, miny, maxy)) return;
+  if (skip(clampInt(minx - 1, -9, SCREEN_W + 9), clampInt(miny - 1, -9, SCREEN_H + 9), clampInt(maxx + 2, -9, SCREEN_W + 9), clampInt(maxy + 2, -9, SCREEN_H + 9),
+           record ? shape(8, c, 255, ax, ay, bx, by, cx, cy) : 0)) return;
   int ya = clampInt(floorf(miny), y0, y0 + rows), yb = clampInt(ceilf(maxy), y0 - 1, y0 + rows - 1);
   int xa = clampInt(floorf(minx), 0, SCREEN_W), xb = clampInt(ceilf(maxx), -1, SCREEN_W - 1);
   float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
@@ -169,7 +259,7 @@ int Canvas::textWidth(const char *s, int size) {
 }
 
 // A typeface glyph: each pixel carries how much of it the letter covers, blended over what is already there.
-static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, int y, Color col) {
+HOT static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, int y, Color col) {
   const int stride = (g.w + 1) / 2;
   for (int row = 0; row < f->height; row++) {
     int py = y + row;
@@ -182,10 +272,25 @@ static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, int y
   }
 }
 
-void Canvas::text(int x, int y, const char *s, int scale, Color c) {
+static uint32_t textSum(int x, int y, const char *s, int scale, Color c) {
+  uint32_t h = mixIn(mixIn(mixIn(mixIn(9, c), (uint32_t)x), (uint32_t)y), (uint32_t)(scale * 256 + active_font));
+  return mixBytes(h, s, strlen(s));
+}
+
+HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
   if (scale < 1) return;
   if (const FontFace *f = faceFor(scale)) {
     if (y + f->height <= y0 || y >= y0 + rows) return;
+    if (record || plan) {
+      int left = x, right = x, pen = x;                            // a letter may lean out past its own width
+      for (const char *p = s; *p; p++) {
+        const Glyph &g = glyphFor(f, (unsigned char)*p);
+        if (pen + g.left < left) left = pen + g.left;
+        if (pen + g.left + g.w > right) right = pen + g.left + g.w;
+        pen += g.advance;
+      }
+      if (skip(left, y, right, y + f->height - 1, record ? textSum(x, y, s, scale, c) : 0)) return;
+    }
     for (; *s; s++) {
       const Glyph &g = glyphFor(f, (unsigned char)*s);
       if (x + g.left + g.w > 0 && x + g.left < SCREEN_W) drawGlyph(*this, f, g, x, y, c);
@@ -194,6 +299,7 @@ void Canvas::text(int x, int y, const char *s, int scale, Color c) {
     return;
   }
   if (y + 8 * scale <= y0 || y >= y0 + rows) return;
+  if ((record || plan) && skip(x, y, x + 6 * scale * (int)strlen(s), y + 8 * scale - 1, record ? textSum(x, y, s, scale, c) : 0)) return;
   // The classic pixel font: work out once which of the glyph's eight rows fall in this strip, then write pixels
   // straight into the buffer.
   for (; *s; s++, x += 6 * scale) {

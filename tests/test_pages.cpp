@@ -35,6 +35,20 @@ bool sameInStrips(Radar &r) {
   Canvas all(whole, 0, SCREEN_H);
   r.draw(all);
   for (int y = 0; y < SCREEN_H; y += 40) { Canvas c(strips + y * SCREEN_W, y, 40); r.draw(c); }
+  // and again as the device does it, drawing only the cells that differ from the last thing shown here
+  static CellPlan plan;
+  static uint16_t shown[SCREEN_W * SCREEN_H], strip[SCREEN_W * CELL_H];
+  plan.begin();
+  Canvas notes(plan);
+  r.draw(notes);
+  plan.finish();
+  for (int cy = 0; cy < CELLS_Y; cy++) {
+    Canvas c(strip, cy * CELL_H, CELL_H);
+    c.plan = &plan;
+    r.draw(c);
+    for (int i = 0; i < SCREEN_W * CELL_H; i++) if (plan.dirty[cy] >> (i % SCREEN_W / CELL_W) & 1) shown[cy * CELL_H * SCREEN_W + i] = strip[i];
+  }
+  if (memcmp(whole, shown, sizeof whole) != 0) return false;
   return memcmp(whole, strips, sizeof whole) == 0;
 }
 int litPixels(Radar &r) {

@@ -35,6 +35,7 @@
 
 #include "admin_html.h"
 #include "alert.h"
+#include "bench.h"
 #include "config.h"
 #include "control.h"
 #include "feed.h"
@@ -90,10 +91,14 @@ static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total
 // and hands it over; the sender task works out what changed, turns it for the panel and clocks it out over SPI while the
 // loop is already drawing the next strip.
 // Word-aligned: the checksum reads the strips a word at a time, and the SPI driver's DMA wants an aligned buffer.
-static uint16_t strips[2][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
-static uint16_t turned[SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));      // a block as the panel wants it (sender task only)
-struct StripJob { uint8_t buf; int16_t y0; bool last; };
+static const int STRIPS = 3;                              // one being sent, one waiting, one being drawn
+static uint16_t strips[STRIPS][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
+static const int PIECE = 60;                              // columns turned and sent at a time
+static uint16_t turned[PIECE * BAND_ROWS] __attribute__((aligned(4)));         // a piece of a block as the panel wants it (sender task only)
+struct StripJob { uint8_t buf; int16_t y0; bool last; uint32_t drawn; };   // drawn: a bit for each cell that was
 static QueueHandle_t free_q, work_q;
+static volatile uint32_t frames_out = 0, frames_sent = 0;  // handed to the sender, and finished by it: equal when it is idle
+static volatile uint32_t picture = 0;                     // running checksum of every frame sent, for the speed test
 
 // The panel is driven through the ESP-IDF SPI driver with DMA, which clocks a whole block out at the full 80 MHz. (The
 // Arduino SPI class feeds the hardware 64 bytes at a time and manages a little over half that.)
@@ -140,63 +145,62 @@ static void panelInit() {
 
 // The panel is mounted a quarter turn round: upright (x, y) is panel column 359 - y, panel row x. So an upright block of
 // rows and columns becomes a block of panel columns and rows, sent row by row, most-significant byte first.
-static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // columns x0..x1 of the strip starting at row y0
-  int n = 0;
-  for (int x = x0; x <= x1; x++)
-    for (int y = BAND_ROWS - 1; y >= 0; y--) turned[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
+HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // columns x0..x1 of the strip starting at row y0
   int c0 = SCREEN_H - BAND_ROWS - y0, c1 = SCREEN_H - 1 - y0;
   uint8_t cols[4] = {(uint8_t)(c0 >> 8), (uint8_t)c0, (uint8_t)(c1 >> 8), (uint8_t)c1};
   uint8_t rows[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
   panelCmd(0x2A, cols, 4); panelCmd(0x2B, rows, 4); panelCmd(0x2C, nullptr, 0);
-  spiOut((const uint8_t *)turned, (size_t)n * 2);
+  for (int x = x0; x <= x1;) {                             // the panel carries on where the last piece ended
+    int n = 0;
+    for (const int end = min(x + PIECE, x1 + 1); x < end; x++)
+      for (int y = BAND_ROWS - 1; y >= 0; y--) turned[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
+    spiOut((const uint8_t *)turned, (size_t)n * 2);
+  }
 }
 
 // Only the parts of the screen that changed are sent: most of it is the same from one frame to the next, and sending
-// all 259 KB every time is what would limit the frame rate. The screen is divided into cells and a checksum of what each
-// one last showed is remembered; a cell is sent when its checksum changes. (Comparing against a full copy of the last
-// frame also works, but reading that copy back from PSRAM cost more than the sending it saved.)
-static const int CELL = 20;                               // cells are CELL wide and one strip tall
-static uint32_t cell_sum[SCREEN_H / BAND_ROWS][SCREEN_W / CELL];
+// all 259 KB every time is what would limit the frame rate. Each strip is divided into slices a few columns wide and a
+// checksum of what each one last showed is remembered; a slice is sent when its checksum changes (see changedSpans).
+// (Comparing against a full copy of the last frame also works, but reading that copy back from PSRAM cost more than the
+// sending it saved.)
+// The drawing works the same way one step earlier (see CellPlan): cells whose shapes have not changed are not even drawn,
+// and are passed over here. Those that were drawn are still compared, as a shape can move without changing a pixel.
+static_assert(CELL_H == BAND_ROWS, "a cell is one strip tall");
+static uint32_t slice_sum[SCREEN_H / BAND_ROWS][SLICES_X];
 static bool send_all = true;
-static uint32_t perf_draw_us = 0, perf_wait_us = 0, perf_diff_us = 0, perf_send_us = 0, perf_sent_px = 0, perf_frames = 0;
+static CellPlan plan;                                     // the main loop's; the sender is told what it needs in each job
+static uint32_t perf_plan_us = 0, perf_drawn_cells = 0;
+static uint32_t perf_draw_us = 0, perf_wait_us = 0, perf_diff_us = 0, perf_send_us = 0, perf_sent_px = 0, perf_blocks = 0, perf_frames = 0;
 
-static void pushBand(const uint16_t *band, int y0) {
+HOT static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   uint32_t t = micros();
-  uint32_t *sums = cell_sum[y0 / BAND_ROWS];
-  bool dirty[SCREEN_W / CELL];
-  for (int cx = 0; cx < SCREEN_W / CELL; cx++) {
-    uint32_t h = 2166136261u;
-    for (int y = 0; y < BAND_ROWS; y++) {
-      const uint32_t *w = (const uint32_t *)(band + y * SCREEN_W + cx * CELL);   // CELL pixels are CELL / 2 words
-      for (int i = 0; i < CELL / 2; i++) h = (h ^ w[i]) * 0x9E3779B1u;
-    }
-    dirty[cx] = send_all || h != sums[cx];
-    sums[cx] = h;
-  }
+  Span spans[CELLS_X * 2];
+  const int n = changedSpans(band, drawn, slice_sum[y0 / BAND_ROWS], send_all, spans);
   perf_diff_us += micros() - t;
   t = micros();
-  for (int cx = 0; cx < SCREEN_W / CELL;) {                // send each run of changed cells as one block
-    if (!dirty[cx]) { cx++; continue; }
-    int end = cx;
-    while (end + 1 < SCREEN_W / CELL && dirty[end + 1]) end++;
-    pushBlock(band, y0, cx * CELL, (end + 1) * CELL - 1);
-    perf_sent_px += (end - cx + 1) * CELL * BAND_ROWS;
-    cx = end + 1;
+  for (int i = 0; i < n; i++) {
+    pushBlock(band, y0, spans[i].x0, spans[i].x1);
+    perf_sent_px += (spans[i].x1 - spans[i].x0 + 1) * BAND_ROWS;
   }
+  perf_blocks += n;
   perf_send_us += micros() - t;
 }
 
-static void senderTask(void *) {
+HOT static void senderTask(void *) {
   StripJob job;
   for (;;) {
     xQueueReceive(work_q, &job, portMAX_DELAY);
-    pushBand(strips[job.buf], job.y0);
+    pushBand(strips[job.buf], job.y0, job.drawn);
     xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
+      for (auto &row : slice_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
+      frames_sent = frames_sent + 1;
       send_all = false;                                    // the whole screen has now been sent at least once
-      // The loop feeds this task as fast as it can take it, so without a pause it would never stop running, the idle
-      // task on this core would starve, and the watchdog would reset the device. Give way briefly once a frame.
-      vTaskDelay(pdMS_TO_TICKS(2));
+      // The loop feeds this task as fast as it can take it, so without a pause it might never stop running, the idle
+      // task on this core would starve, and the watchdog would reset the device. Give way briefly, ten times a second:
+      // doing so every frame cost several frames a second.
+      static uint32_t paused = 0;
+      if (millis() - paused >= 100) { vTaskDelay(pdMS_TO_TICKS(2)); paused = millis(); }
     }
   }
 }
@@ -204,6 +208,49 @@ static void senderTask(void *) {
 static void setBacklight(int v) {                  // 0..1023. The pin is active low.
   brightness = constrain(v, 0, 1023);
   ledcWrite(PIN_BL, 1023 - brightness);
+}
+
+// Draw the radar as it now stands and hand it to the sender, strip by strip. The caller holds the radar lock.
+static void paint(Canvas &c) {
+  radar.draw(c);
+  if (!boot_note[0]) return;
+  int lines = 1 + (note2[0] ? 1 : 0) + (note3[0] ? 1 : 0), top = 300 - (lines - 1) * 22;
+  c.blendRect(0, top - 8, SCREEN_W, lines * 22 + 12, rgb(0, 14, 8), 225);
+  c.textCentred(180, top, boot_note, 2, rgb(255, 240, 80));
+  if (note2[0]) c.textCentred(180, top + 22, note2, 2, rgb(230, 230, 230));
+  if (note3[0]) c.textCentred(180, top + 44, note3, 2, rgb(230, 230, 230));
+}
+
+static bool still = false;                                 // nothing on the screen changed in the last frame
+static void renderFrame() {
+  still = true;
+  radar.prepare();
+  uint32_t p = micros();
+  plan.begin();
+  Canvas notes(plan);
+  paint(notes);
+  plan.finish();
+  perf_plan_us += micros() - p;
+  frames_out = frames_out + 1;
+  for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
+    const uint32_t drawn = plan.dirty[y0 / BAND_ROWS];
+    const bool last = y0 + BAND_ROWS >= SCREEN_H;
+    if (drawn) still = false;
+    if (!drawn && !last) continue;                         // nothing to send; the last one also ends the frame
+    uint8_t buf;
+    uint32_t w = micros();
+    xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
+    perf_wait_us += micros() - w;
+    uint32_t t = micros();
+    Canvas c(strips[buf], y0, BAND_ROWS);
+    c.plan = &plan;
+    if (drawn) paint(c);
+    perf_drawn_cells += __builtin_popcount(drawn);
+    perf_draw_us += micros() - t;
+    StripJob job{buf, (int16_t)y0, last, drawn};
+    xQueueSend(work_q, &job, portMAX_DELAY);
+  }
+  frames++; perf_frames++;
 }
 
 static void drawFrame(bool demo) {
@@ -223,27 +270,7 @@ static void drawFrame(bool demo) {
   radar.clock_min = (int16_t)clockMinutes((long long)time(nullptr), clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min);
   radar.clock_utc = clock_auto && !zone_known;       // zone not found yet: UTC, marked Z
   radar.tick(t0);
-  radar.prepare();
-  for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
-    uint8_t buf;
-    uint32_t w = micros();
-    xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
-    perf_wait_us += micros() - w;
-    uint32_t t = micros();
-    Canvas c(strips[buf], y0, BAND_ROWS);
-    radar.draw(c);
-    if (boot_note[0]) {
-      int lines = 1 + (note2[0] ? 1 : 0) + (note3[0] ? 1 : 0), top = 300 - (lines - 1) * 22;
-      c.blendRect(0, top - 8, SCREEN_W, lines * 22 + 12, rgb(0, 14, 8), 225);
-      c.textCentred(180, top, boot_note, 2, rgb(255, 240, 80));
-      if (note2[0]) c.textCentred(180, top + 22, note2, 2, rgb(230, 230, 230));
-      if (note3[0]) c.textCentred(180, top + 44, note3, 2, rgb(230, 230, 230));
-    }
-    perf_draw_us += micros() - t;
-    StripJob job{buf, (int16_t)y0, y0 + BAND_ROWS >= SCREEN_H};
-    xQueueSend(work_q, &job, portMAX_DELAY);
-  }
-  frames++; perf_frames++;
+  renderFrame();
 }
 
 // ---- which firmware boots ----
@@ -272,10 +299,11 @@ static bool include_ground = false;
 static Aircraft *fresh = nullptr;                   // the feed task's working list (in PSRAM when there is some)
 
 struct RouteEntry { char callsign[9]; RouteInfo info; bool known; uint32_t when_ms; };
-static RouteEntry route_cache[48];
+static const int ROUTES_KEPT = 96;                  // more than MAX_AIRCRAFT, or a full sky would be looked up over and over
+static RouteEntry *route_cache = nullptr;           // in PSRAM when there is some; only the feed task uses it
 static int route_next = 0;
 static RouteEntry *findRoute(const char *cs) {
-  for (RouteEntry &e : route_cache) if (e.callsign[0] && strcmp(e.callsign, cs) == 0) return &e;
+  for (int i = 0; i < ROUTES_KEPT; i++) if (route_cache[i].callsign[0] && strcmp(route_cache[i].callsign, cs) == 0) return &route_cache[i];
   return nullptr;
 }
 
@@ -285,18 +313,57 @@ static bool verify_certs = true;
 static WiFiClient plain_client;
 static void secure(WiFiClientSecure &c) { if (verify_certs) c.useBuiltinCACertBundle(); else c.setInsecure(); }
 
+// Starting a secure connection is a lot of work, and the feed is asked every few seconds, so the last connection is kept
+// and used again if the next request is to the same site. There is memory for only one: it is closed before another is
+// opened. Only the feed task uses it. Anything else that needs the memory sets link_wanted and waits for link_open to clear.
+struct Link { WiFiClientSecure tls; HTTPClient http; String site; bool verify; };
+static Link *kept_link = nullptr;
+static volatile bool link_open = false, link_wanted = false;
+static int links_opened = 0, links_reused = 0;
+
+static void closeLink() {
+  if (kept_link) { kept_link->tls.stop(); delete kept_link; kept_link = nullptr; }
+  link_open = false;
+}
+
+// Sends a request and returns the HTTP code, or less than 1 if there was no answer. The caller reads all of the reply and
+// then calls doneLink(true), or doneLink(false) if it did not: what is left of one reply must not be taken for the next.
+static int getLink(const String &url) {
+  int slash = url.indexOf('/', url.indexOf("://") + 3);
+  String site = slash < 0 ? url : url.substring(0, slash);
+  bool secured = url.startsWith("https://");
+  for (;;) {
+    bool again = kept_link && kept_link->site == site && kept_link->verify == verify_certs && kept_link->http.connected();
+    if (!again) {
+      closeLink();
+      kept_link = new Link();
+      link_open = true;
+      kept_link->site = site; kept_link->verify = verify_certs;
+      secure(kept_link->tls);
+      kept_link->http.setReuse(secured);
+      links_opened++;
+    } else links_reused++;
+    HTTPClient &http = kept_link->http;
+    http.setUserAgent(USER_AGENT);
+    http.setConnectTimeout(8000); http.setTimeout(8000);
+    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client, url)) ? http.GET() : -100;
+    if (code > 0 || !again) return code;
+    closeLink();                                     // the site had closed the kept one: once more, with a new one
+  }
+}
+static void doneLink(bool all_read) {
+  if (!kept_link) return;
+  kept_link->http.end();
+  if (!all_read || !kept_link->site.startsWith("https://") || !kept_link->http.connected()) closeLink();
+}
+
 static bool httpsGet(const String &url, String &body) {
-  WiFiClientSecure client;
-  secure(client);
-  HTTPClient http;
-  http.setUserAgent(USER_AGENT);
-  http.setConnectTimeout(8000); http.setTimeout(8000);
-  if (!(url.startsWith("https://") ? http.begin(client, url) : http.begin(plain_client, url))) return false;
-  int code = http.GET();
+  int code = getLink(url);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
-  if (ok) body = http.getString();
-  http.end();
-  return ok && body.length() > 0;
+  if (ok) body = kept_link->http.getString();
+  ok = ok && body.length() > 0;
+  doneLink(ok);
+  return ok;
 }
 
 static void pollFeed() {
@@ -349,62 +416,85 @@ static bool airportInfo(const char *icao, AirportEntry &out) {
   return true;
 }
 
-// One callsign per cycle. The first service's answer is used if it fits where the aircraft is; if it has none, or one
-// that does not fit, a second service is asked and its answer held to the same test. A route that fails is not shown:
-// no route is better than a wrong one.
-static void lookupOneRoute() {
-  char cs[9] = "";
-  double lat = 0, lon = 0; float track = 0; int climb = 0;
+// The first service's answer is used if it fits where the aircraft is; if it has none, or one that does not fit, a second
+// service is asked and its answer held to the same test. A route that fails is not shown: no route is better than a wrong
+// one. Connecting to a service takes seconds and each question after that a fraction of one, so several callsigns are
+// asked about at once. The second service waits for the next cycle, so that positions are never held up by both.
+struct RouteAsk { char cs[9]; double lat, lon; float track; int climb; RouteInfo info; bool rejected; };
+static const int ROUTES_AT_ONCE = 8;
+static const uint32_t ROUTES_MS = 8000;             // ask no more after this long: the positions are getting old
+static RouteAsk second_asks[ROUTES_AT_ONCE];
+static int second_count = 0;
+
+static void storeRoute(const RouteAsk &q) {
+  Lock lock;
+  RouteEntry *e = findRoute(q.cs);
+  if (!e) { e = &route_cache[route_next]; route_next = (route_next + 1) % ROUTES_KEPT; }
+  memcpy(e->callsign, q.cs, sizeof e->callsign); e->info = q.info; e->known = q.info.airline[0] || q.info.origin[0]; e->when_ms = millis();
+  if (!e->known) return;
+  for (int i = 0; i < radar.count; i++) {
+    Aircraft &a = radar.ac[i];
+    if (strcmp(a.callsign, q.cs) != 0) continue;
+    memcpy(a.airline, q.info.airline, sizeof a.airline); memcpy(a.origin, q.info.origin, sizeof a.origin); memcpy(a.dest, q.info.dest, sizeof a.dest);
+  }
+}
+
+static void askSecondService() {
+  uint32_t began = millis();
+  int done = 0;
+  for (; done < second_count && millis() - began < ROUTES_MS; done++) {
+    RouteAsk &q = second_asks[done];
+    String url = ROUTE_HEXDB, body;
+    url.replace("{callsign}", q.cs);
+    char o[5], d[5];
+    if (!httpsGet(url, body)) { second_count = 0; return; }                // network trouble: start again with these next cycle
+    if (parseHexdbRoute(body.c_str(), body.length(), o, d)) {
+      AirportEntry ao, ad;
+      if (airportInfo(o, ao) && airportInfo(d, ad)) {
+        RouteInfo second = q.info;
+        snprintf(second.origin, sizeof second.origin, "%s", ao.iata); snprintf(second.dest, sizeof second.dest, "%s", ad.iata);
+        second.o_lat = ao.lat; second.o_lon = ao.lon; second.d_lat = ad.lat; second.d_lon = ad.lon; second.have_pos = true;
+        if (routeFit(second, q.lat, q.lon, q.track, q.climb) == RouteFit::Fits) q.info = second;
+      }
+    }
+    { Lock lock; second_opinions++; routes_rejected += q.rejected; }
+    storeRoute(q);
+  }
+  second_count -= done;
+  for (int i = 0; i < second_count; i++) second_asks[i] = second_asks[done + i];
+}
+
+static void lookupRoutes() {
+  if (second_count) { askSecondService(); return; }
+  static RouteAsk asks[ROUTES_AT_ONCE];
+  int n = 0;
   {
     Lock lock;
-    for (int i = 0; i < radar.count; i++) {
+    for (int i = 0; i < radar.count && n < ROUTES_AT_ONCE; i++) {
       float x, y;
       const Aircraft &a = radar.ac[i];
       if (!lookupableCallsign(a.callsign) || !radar.project(a, x, y)) continue;
       RouteEntry *e = findRoute(a.callsign);
       if (e && (e->known || millis() - e->when_ms < 30UL * 60UL * 1000UL)) continue;
-      memcpy(cs, a.callsign, sizeof cs); lat = a.lat; lon = a.lon; track = a.track_deg; climb = a.climb_fpm;
-      break;
+      RouteAsk &q = asks[n++];
+      q = RouteAsk();
+      memcpy(q.cs, a.callsign, sizeof q.cs); q.lat = a.lat; q.lon = a.lon; q.track = a.track_deg; q.climb = a.climb_fpm;
     }
   }
-  if (!cs[0]) return;
-  String url = ROUTE_ADSBDB, body;
-  url.replace("{callsign}", cs);
-  RouteInfo info;
-  RouteResult res = httpsGet(url, body) ? parseRoute(body.c_str(), body.length(), info) : RouteResult::Bad;
-  body = String();
-  if (res == RouteResult::Bad) { Lock lock; lookups++; return; }           // network trouble: ask again next cycle
-
-  bool rejected = false, asked_second = false, retry = false;
-  if (res != RouteResult::Found || routeFit(info, lat, lon, track, climb) == RouteFit::DoesNotFit) {
-    rejected = res == RouteResult::Found;
-    asked_second = true;
-    info.origin[0] = info.dest[0] = 0; info.have_pos = false;              // keep the airline name, drop the route
-    String url2 = ROUTE_HEXDB, body2;
-    url2.replace("{callsign}", cs);
-    char o[5], d[5];
-    if (!httpsGet(url2, body2)) retry = true;
-    else if (parseHexdbRoute(body2.c_str(), body2.length(), o, d)) {
-      AirportEntry ao, ad;
-      if (airportInfo(o, ao) && airportInfo(d, ad)) {
-        RouteInfo second = info;
-        snprintf(second.origin, sizeof second.origin, "%s", ao.iata); snprintf(second.dest, sizeof second.dest, "%s", ad.iata);
-        second.o_lat = ao.lat; second.o_lon = ao.lon; second.d_lat = ad.lat; second.d_lon = ad.lon; second.have_pos = true;
-        if (routeFit(second, lat, lon, track, climb) == RouteFit::Fits) info = second;
-      }
-    }
-  }
-  Lock lock;
-  lookups++; second_opinions += asked_second; routes_rejected += rejected;
-  if (retry) return;
-  RouteEntry *e = findRoute(cs);
-  if (!e) { e = &route_cache[route_next]; route_next = (route_next + 1) % (int)(sizeof route_cache / sizeof route_cache[0]); }
-  memcpy(e->callsign, cs, sizeof e->callsign); e->info = info; e->known = info.airline[0] || info.origin[0]; e->when_ms = millis();
-  if (!e->known) return;
-  for (int i = 0; i < radar.count; i++) {
-    Aircraft &a = radar.ac[i];
-    if (strcmp(a.callsign, cs) != 0) continue;
-    memcpy(a.airline, info.airline, sizeof a.airline); memcpy(a.origin, info.origin, sizeof a.origin); memcpy(a.dest, info.dest, sizeof a.dest);
+  uint32_t began = millis();
+  for (int i = 0; i < n && millis() - began < ROUTES_MS; i++) {
+    RouteAsk &q = asks[i];
+    String url = ROUTE_ADSBDB, body;
+    url.replace("{callsign}", q.cs);
+    bool answered = httpsGet(url, body);
+    RouteResult res = answered ? parseRoute(body.c_str(), body.length(), q.info) : RouteResult::Bad;
+    { Lock lock; lookups++; }
+    if (!answered) return;                                                 // network trouble: ask again next cycle
+    if (res == RouteResult::Bad) continue;
+    if (res == RouteResult::Found && routeFit(q.info, q.lat, q.lon, q.track, q.climb) != RouteFit::DoesNotFit) { storeRoute(q); continue; }
+    q.rejected = res == RouteResult::Found;
+    q.info.origin[0] = q.info.dest[0] = 0; q.info.have_pos = false;        // keep the airline name, drop the route
+    second_asks[second_count++] = q;
   }
 }
 
@@ -584,14 +674,9 @@ static int pngLine(PNGDRAW *d) {
 }
 
 static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
-  WiFiClientSecure client;
-  secure(client);
-  HTTPClient http;
-  http.setUserAgent(USER_AGENT);
-  http.setConnectTimeout(8000); http.setTimeout(8000);
-  if (!(url.startsWith("https://") ? http.begin(client, url) : http.begin(plain_client, url))) return false;
   bool ok = false;
-  if (http.GET() == 200) {
+  if (getLink(url) == 200) {
+    HTTPClient &http = kept_link->http;
     len = http.getSize();
     if (len > 0 && len <= 300000 && (data = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM)) != nullptr) {
       // Read until it is all here. A tile arrives in bursts, so a single read with the stream's short timeout gives up early.
@@ -608,7 +693,7 @@ static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
       if (!ok) { heap_caps_free(data); data = nullptr; }
     }
   }
-  http.end();
+  doneLink(ok);
   return ok;
 }
 
@@ -781,13 +866,17 @@ static void fetchOneLogo() {
 static void feedTask(void *) {
   fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
+  route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (;;) {
     uint32_t began = millis();
+    if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
     if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
-    if (fresh && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupOneRoute(); }
+    if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
-    vTaskDelay(pdMS_TO_TICKS(took < every ? every - took : 200));
+    if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
+    uint32_t rest = took < every ? every - took : 200;
+    for (uint32_t from = millis(); millis() - from < rest && !link_wanted; ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
   }
 }
 
@@ -1090,8 +1179,79 @@ static void hPerf() {
   uint32_t n = perf_frames ? perf_frames : 1;
   String j = String("{\"frames\":") + String(perf_frames) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) + ",\"diff_us\":" + String(perf_diff_us / n) +
              ",\"send_us\":" + String(perf_send_us / n) + ",\"sent_percent\":" + String(perf_sent_px / n * 100 / (SCREEN_W * SCREEN_H)) + ",\"frame_ms\":" + String(frame_ms) + "}";
-  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_frames = 0;
+  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = 0;
   server.send(200, "application/json", j);
+}
+
+// A repeatable speed test: made-up skies (see bench.h) drawn flat out, so every run draws the same frames and two builds
+// can be compared. ?scene= picks one; without it all are run, which takes about half a minute. For each:
+//   fps, slow_fps   the average, and the average of the slowest twentieth of the frames: how much it stutters
+//   worst_ms        the longest frame
+//   picture         a checksum of every frame as sent: if it changes, the drawing changed
+// The rest is where the time went, per frame. Switches (sweep=0, labels=0 and so on) show what each part costs. Live data
+// stops meanwhile, so this says nothing of what fetching it costs. The screen shows the test while it runs.
+struct BenchRun { Radar kept; BenchData data; uint32_t us[BENCH_FRAMES]; };
+
+static String benchOne(const BenchScene &scene, BenchRun &b) {
+  ScopeCache *cache = radar.cache;
+  radar.~Radar(); new (&radar) Radar();                    // in place: one is too big for the stack
+  radar.cache = cache;
+  benchStart(radar, scene, b.data);
+  for (int i = 0; i < TOGGLE_COUNT; i++) if (server.hasArg(TOGGLES[i].name)) radar.set.*TOGGLES[i].field = server.arg(TOGGLES[i].name) != "0";
+  if (server.hasArg("font")) radar.set.font = (uint8_t)max(0, fontIndex(server.arg("font").c_str()));
+  if (cache) cache->valid = false;                         // the last scene's map had the same address and version
+  const int n = BENCH_FRAMES;
+  benchFrame(radar, scene, b.data, 0);
+  renderFrame(); renderFrame();                            // two frames to settle, then the ones that count
+  while (frames_sent != frames_out) delay(1);
+  picture = 2166136261u;
+  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
+  const uint32_t start = micros();
+  uint32_t last = start;
+  for (int i = 0; i < n; i++) {
+    if (i) benchFrame(radar, scene, b.data, i);
+    renderFrame();
+    const uint32_t now = micros();
+    b.us[i] = now - last; last = now;
+    esp_task_wdt_reset();
+  }
+  while (frames_sent != frames_out) delay(1);
+  const uint32_t wall = micros() - start;
+  std::sort(b.us, b.us + n, [](uint32_t x, uint32_t y) { return x > y; });
+  uint32_t slow = 0;
+  for (int i = 0; i < n / 20; i++) slow += b.us[i];
+  return String("{\"scene\":\"") + scene.name + "\",\"planes\":" + String(scene.planes) + ",\"fps\":" + String(n * 1e6f / wall, 1) +
+         ",\"slow_fps\":" + String(n / 20 * 1e6f / slow, 1) + ",\"worst_ms\":" + String(b.us[0] / 1000.0f, 1) +
+         ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
+         ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) +
+         ",\"drawn_cells\":" + String(perf_drawn_cells / n) + ",\"sent_px\":" + String(perf_sent_px / n) + ",\"blocks\":" + String(perf_blocks / n) +
+         ",\"picture\":\"" + String(picture, HEX) + "\"}";
+}
+
+static void hBench() {
+  touch();
+  const String want = server.arg("scene");
+  bool known = !want.length();
+  for (int i = 0; i < BENCH_SCENE_COUNT; i++) if (want == BENCH_SCENES[i].name) known = true;
+  if (!known) { server.send(400, "text/plain", "no such scene"); return; }
+  void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
+  if (!mem) { server.send(503, "text/plain", "no memory"); return; }
+  link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
+  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) { delay(20); esp_task_wdt_reset(); }
+  String j = "[";
+  {
+    Lock lock;
+    BenchRun *b = new (mem) BenchRun();
+    b->kept = radar;
+    for (int i = 0; i < BENCH_SCENE_COUNT; i++)
+      if (!want.length() || want == BENCH_SCENES[i].name) j += (j.length() > 1 ? "," : "") + benchOne(BENCH_SCENES[i], *b);
+    radar = b->kept;
+    if (radar.cache) radar.cache->valid = false;
+    b->~BenchRun();
+  }
+  link_wanted = false;
+  heap_caps_free(mem);
+  server.send(200, "application/json", j + "]");
 }
 
 // Reading the status does not count as someone using the device: a page left open polling it must not hold off the
@@ -1116,6 +1276,7 @@ static void hStatus() {
   j += ",\"map\":" + String(radar.map ? "true" : "false") + ",\"map_zoom\":" + String(map_front ? map_front->zoom : -1);
   j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
   j += ",\"time_set\":" + String(time(nullptr) > 1700000000 ? "true" : "false") + ",\"verify_certs\":" + String(verify_certs ? "true" : "false");
+  j += ",\"links_opened\":" + String(links_opened) + ",\"links_reused\":" + String(links_reused);
   j += ",\"logos\":" + String(logos_loaded) + ",\"logos_missing\":" + String(logos_missing);
   j += ",\"fs\":" + String(fs_ok ? "true" : "false") + ",\"cache_files\":" + String(cache_files) + ",\"cache_kb\":" + String(cache_bytes / 1024) + ",\"cache_hits\":" + String(cache_hits);
   j += ",\"cache_writes\":" + String(cache_writes) + ",\"cache_evictions\":" + String(cache_evictions) + ",\"fs_free_kb\":" + String(fs_ok ? (unsigned)(fs_free_bytes / 1024) : 0);
@@ -1229,6 +1390,9 @@ static void hKeep() {                                // "keep this firmware": th
 // for this) and to one good one. With checking on, only the good one should connect.
 static void hTlsTest() {
   touch();
+  link_wanted = true;                                // there is memory for one secure connection at a time
+  bool watched = esp_task_wdt_delete(nullptr) == ESP_OK;    // one slow site can outlast the watchdog, which would restart the radar
+  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) delay(20);
   static const char *const sites[] = {"https://expired.badssl.com/", "https://self-signed.badssl.com/", "https://wrong.host.badssl.com/",
                                       "https://untrusted-root.badssl.com/", "https://tile.openstreetmap.org/0/0/0.png"};
   String j = String("{\"checking\":") + (verify_certs ? "true" : "false") + ",\"time_set\":" + (time(nullptr) > 1700000000 ? "true" : "false") + ",\"connected\":{";
@@ -1240,9 +1404,10 @@ static void hTlsTest() {
     http.setConnectTimeout(8000); http.setTimeout(8000);
     int code = http.begin(client, sites[i]) ? http.GET() : -100;
     http.end();
-    esp_task_wdt_reset();                             // several slow connections in one call from the main loop
     j += String(i ? "," : "") + "\"" + String(sites[i] + 8) + "\":" + (code > 0 ? "true" : "false");
   }
+  link_wanted = false;
+  if (watched) esp_task_wdt_add(nullptr);
   server.send(200, "application/json", j + "}}");
 }
 // "Start this firmware once more, still on trial." Points the boot selector at this image without confirming it, so
@@ -1281,6 +1446,8 @@ void setup() {
   if (psramOk()) {                                             // with the external memory, keep the still background ready
     void *mem = heap_caps_malloc(sizeof(ScopeCache), MALLOC_CAP_SPIRAM);
     if (mem) radar.cache = new (mem) ScopeCache();
+    uint8_t *icons = (uint8_t *)heap_caps_malloc(ICONS_KEPT * ICON_BYTES, MALLOC_CAP_SPIRAM);
+    if (icons) keepIconsIn(icons, ICONS_KEPT);
   }
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
@@ -1297,8 +1464,8 @@ void setup() {
 #endif
 
   panelInit();
-  free_q = xQueueCreate(2, sizeof(uint8_t)); work_q = xQueueCreate(2, sizeof(StripJob));
-  for (uint8_t i = 0; i < 2; i++) xQueueSend(free_q, &i, 0);
+  free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS, sizeof(StripJob));
+  for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
   xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
   drawFrame(!live_mode);
@@ -1365,6 +1532,7 @@ void setup() {
   server.on("/api/reboot", HTTP_POST, KEYED(hReboot));
   server.on("/reboot", KEYED(hReboot));
   server.on("/perf", hPerf);
+  server.on("/bench", KEYED(hBench));
   server.on("/psramtest", KEYED(hPsramTest));
   server.on("/tlstest", KEYED(hTlsTest));
   server.on("/stay", KEYED(hStay));
@@ -1402,6 +1570,7 @@ void loop() {
   if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }
 
   drawFrame(!live_mode);
+  if (still) delay(5);                                       // no sense racing round, keeping the feed from the radar lock
 
   static uint32_t checked_ms = 0, frames_then = 0;
   static bool is_confirmed = false, armed_for_trial = false;
