@@ -33,6 +33,11 @@
     <p id="msg"></p>
     <p class="hint">The radar never sends its saved password back to this page. If a field is filled in, your browser may have autofilled it. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
   </section>
+  <section>
+    <strong>Saved network</strong>
+    <p class="hint">Forget the saved Wi-Fi network on the radar. This removes its stored credentials and restarts the setup hotspot; it does not reset other settings.</p>
+    <button id="forget">Forget saved Wi-Fi</button>
+  </section>
 </main>
 <script>
 const $ = s => document.querySelector(s);
@@ -75,6 +80,19 @@ $('#join').onclick = async () => {
     if (!r.ok) { say('The radar did not accept that. Check the name and password.', 'bad'); $('#join').disabled = false; return; }
   } catch (e) {}
   setTimeout(watch, 1500);
+};
+$('#forget').onclick = async () => {
+  if (!confirm('Forget the saved Wi-Fi credentials? The radar will start its setup hotspot.')) return;
+  $('#forget').disabled = true;
+  say('Removing saved Wi-Fi credentials…');
+  try {
+    const r = await fetch('/api/wifi/forget', {method:'POST'});
+    if (!r.ok) throw new Error('forget failed');
+    say('Saved Wi-Fi credentials removed. Connect to the radar setup hotspot to set up a network again.', 'good');
+  } catch (e) {
+    say('The connection was interrupted while changing Wi-Fi. Connect to the radar setup hotspot and check the saved network status.', 'bad');
+    $('#forget').disabled = false;
+  }
 };
 scan();
 </script>

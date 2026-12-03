@@ -989,6 +989,29 @@ static void hWifiJoin() {
   delay(100);                                                              // let the reply out before the radio moves
   tryWifi(join_req.wanted, false);                                         // from memory only, until it has worked
 }
+static void hWifiForget() {
+  touch();
+  wifi_config_t empty = {};
+  bool app_cleared = !prefs.isKey("wifi") || prefs.remove("wifi");
+  esp_err_t storage_result = esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+  esp_err_t driver_result = storage_result == ESP_OK ? esp_wifi_set_config(WIFI_IF_STA, &empty) : storage_result;
+  memset(&empty, 0, sizeof empty);
+  if (!app_cleared || driver_result != ESP_OK) {
+    server.send(500, "application/json", "{\"error\":\"could not clear saved Wi-Fi credentials\"}");
+    return;
+  }
+  memset(&join_req.old, 0, sizeof join_req.old);
+  memset(&join_req.wanted, 0, sizeof join_req.wanted);
+  memset(join_req.ssid, 0, sizeof join_req.ssid);
+  memset(join_req.kept, 0, sizeof join_req.kept);
+  join_req.had_old = false;
+  join_req.state = join_req.IDLE;
+  wifi_legacy_config = false;
+  server.send(200, "application/json", "{\"ok\":true,\"ap\":\"setup hotspot\"}");
+  delay(100);
+  esp_wifi_disconnect();
+  startPortal();
+}
 static void hWifiStatus() {
   static const char *names[] = {"idle", "joining", "joined", "failed", "save_failed"};
   char a[80], b[80];
@@ -1404,6 +1427,7 @@ void setup() {
   server.on("/api/wifi/scan", KEYED_UNLESS_SETUP(hWifiScan));
   server.on("/api/wifi/status", KEYED_UNLESS_SETUP(hWifiStatus));
   server.on("/api/wifi", HTTP_POST, KEYED_UNLESS_SETUP(hWifiJoin));
+  server.on("/api/wifi/forget", HTTP_POST, KEYED_UNLESS_SETUP(hWifiForget));
   server.on("/api/wifi/portal", HTTP_POST, KEYED(hWifiPortal));
   server.on("/api/keep", HTTP_POST, KEYED(hKeep));
   server.on("/api/trial-again", HTTP_POST, KEYED(hTrialAgain));
