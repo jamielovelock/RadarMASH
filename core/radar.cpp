@@ -534,7 +534,7 @@ void Radar::layoutLabels() const {
   layout_key_ = key;
 
   setFont(set.font);
-  static Box taken[MAX_AIRCRAFT * 2 + 1];
+  static Box taken[MAX_AIRCRAFT * 2 + 3];                            // icons and labels, the clock, the notice and the tag box
   static float sx[MAX_AIRCRAFT], sy[MAX_AIRCRAFT];
   static bool seen[MAX_AIRCRAFT];
   int n_taken = 0;
