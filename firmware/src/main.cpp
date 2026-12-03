@@ -35,6 +35,7 @@
 
 #include "admin_html.h"
 #include "alert.h"
+#include "bench.h"
 #include "config.h"
 #include "control.h"
 #include "feed.h"
@@ -1182,52 +1183,75 @@ static void hPerf() {
   server.send(200, "application/json", j);
 }
 
-// A repeatable speed test: made-up traffic, default settings and a fixed clock, drawn flat out, so every run draws the
-// same frames and two builds can be compared. "picture" is a checksum of every frame as sent: if it changes, the drawing
-// changed. Switches (sweep=0, traffic=0 and so on) show what each part costs. The screen shows the test while it runs.
-static void hBench() {
-  touch();
-  const int n = constrain(server.hasArg("frames") ? (int)server.arg("frames").toInt() : 360, 10, 1500);
-  const bool traffic = server.arg("traffic") != "0";
-  Lock lock;
-  void *mem = heap_caps_malloc(sizeof(Radar), MALLOC_CAP_SPIRAM);
-  if (!mem) { server.send(503, "text/plain", "no memory"); return; }
-  Radar *kept = new (mem) Radar(radar);
+// A repeatable speed test: made-up skies (see bench.h) drawn flat out, so every run draws the same frames and two builds
+// can be compared. ?scene= picks one; without it all are run, which takes about half a minute. For each:
+//   fps, slow_fps   the average, and the average of the slowest twentieth of the frames: how much it stutters
+//   worst_ms        the longest frame
+//   picture         a checksum of every frame as sent: if it changes, the drawing changed
+// The rest is where the time went, per frame. Switches (sweep=0, labels=0 and so on) show what each part costs. Live data
+// stops meanwhile, so this says nothing of what fetching it costs. The screen shows the test while it runs.
+struct BenchRun { Radar kept; BenchData data; uint32_t us[BENCH_FRAMES]; };
+
+static String benchOne(const BenchScene &scene, BenchRun &b) {
   ScopeCache *cache = radar.cache;
   radar.~Radar(); new (&radar) Radar();                    // in place: one is too big for the stack
   radar.cache = cache;
-  radar.home_lat = 50; radar.home_lon = 0; radar.clock_min = 754;
+  benchStart(radar, scene, b.data);
   for (int i = 0; i < TOGGLE_COUNT; i++) if (server.hasArg(TOGGLES[i].name)) radar.set.*TOGGLES[i].field = server.arg(TOGGLES[i].name) != "0";
   if (server.hasArg("font")) radar.set.font = (uint8_t)max(0, fontIndex(server.arg("font").c_str()));
-  uint32_t start = 0;
-  for (int i = -2; i < n; i++) {                           // two frames to settle, then the ones that count
-    if (i == 0) {
-      while (frames_sent != frames_out) delay(1);
-      picture = 2166136261u;
-      perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
-      start = micros();
-    }
-    uint32_t t = 100000 + (i + 2) * 33;
-    if ((i + 2) % 150 == 0) {                              // a report every five seconds, gliding in between, as in life
-      demoTraffic(radar, 100000 + (t - 100000) / 20);      // (the demo flies at 20 times life)
-      for (int k = 0; k < radar.count; k++) {
-        Aircraft &a = radar.ac[k];
-        a.live = true; a.fix_lat = a.lat; a.fix_lon = a.lon; a.fix_ms = t;
-      }
-      if (!traffic) radar.count = 0;
-    }
-    radar.tick(t);
+  if (cache) cache->valid = false;                         // the last scene's map had the same address and version
+  const int n = BENCH_FRAMES;
+  benchFrame(radar, scene, b.data, 0);
+  renderFrame(); renderFrame();                            // two frames to settle, then the ones that count
+  while (frames_sent != frames_out) delay(1);
+  picture = 2166136261u;
+  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
+  const uint32_t start = micros();
+  uint32_t last = start;
+  for (int i = 0; i < n; i++) {
+    if (i) benchFrame(radar, scene, b.data, i);
     renderFrame();
+    const uint32_t now = micros();
+    b.us[i] = now - last; last = now;
     esp_task_wdt_reset();
   }
   while (frames_sent != frames_out) delay(1);
-  uint32_t wall = micros() - start;
-  String j = String("{\"frames\":") + String(n) + ",\"frame_us\":" + String(wall / n) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
-             ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) + ",\"drawn_cells\":" + String(perf_drawn_cells / n) +
-             ",\"sent_px\":" + String(perf_sent_px / n) + ",\"blocks\":" + String(perf_blocks / n) + ",\"picture\":\"" + String(picture, HEX) + "\"}";
-  radar = *kept;
+  const uint32_t wall = micros() - start;
+  std::sort(b.us, b.us + n, [](uint32_t x, uint32_t y) { return x > y; });
+  uint32_t slow = 0;
+  for (int i = 0; i < n / 20; i++) slow += b.us[i];
+  return String("{\"scene\":\"") + scene.name + "\",\"planes\":" + String(scene.planes) + ",\"fps\":" + String(n * 1e6f / wall, 1) +
+         ",\"slow_fps\":" + String(n / 20 * 1e6f / slow, 1) + ",\"worst_ms\":" + String(b.us[0] / 1000.0f, 1) +
+         ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
+         ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) +
+         ",\"drawn_cells\":" + String(perf_drawn_cells / n) + ",\"sent_px\":" + String(perf_sent_px / n) + ",\"blocks\":" + String(perf_blocks / n) +
+         ",\"picture\":\"" + String(picture, HEX) + "\"}";
+}
+
+static void hBench() {
+  touch();
+  const String want = server.arg("scene");
+  bool known = !want.length();
+  for (int i = 0; i < BENCH_SCENE_COUNT; i++) if (want == BENCH_SCENES[i].name) known = true;
+  if (!known) { server.send(400, "text/plain", "no such scene"); return; }
+  void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
+  if (!mem) { server.send(503, "text/plain", "no memory"); return; }
+  link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
+  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) { delay(20); esp_task_wdt_reset(); }
+  String j = "[";
+  {
+    Lock lock;
+    BenchRun *b = new (mem) BenchRun();
+    b->kept = radar;
+    for (int i = 0; i < BENCH_SCENE_COUNT; i++)
+      if (!want.length() || want == BENCH_SCENES[i].name) j += (j.length() > 1 ? "," : "") + benchOne(BENCH_SCENES[i], *b);
+    radar = b->kept;
+    if (radar.cache) radar.cache->valid = false;
+    b->~BenchRun();
+  }
+  link_wanted = false;
   heap_caps_free(mem);
-  server.send(200, "application/json", j);
+  server.send(200, "application/json", j + "]");
 }
 
 // Reading the status does not count as someone using the device: a page left open polling it must not hold off the
