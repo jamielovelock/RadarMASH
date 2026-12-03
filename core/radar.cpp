@@ -391,12 +391,21 @@ static const Tri SHAPE_ARROW[] = {                      // plain arrowhead, when
 // Silhouettes are drawn once into small coverage masks and reused, because filling triangles with soft edges for every
 // aircraft on every frame is slow on the device. A mask is kept per shape, size and heading (in 2 degree steps).
 static const int ICON = 32;                               // masks are ICON x ICON, centred on the aircraft
-struct IconMask { const Tri *tris; uint8_t size, heading; uint32_t used; uint8_t a[ICON * ICON]; };
-static IconMask icon_masks[12];
+static_assert(ICON_BYTES == ICON * ICON, "one byte of coverage per pixel");
+struct IconMask { const Tri *tris; uint8_t size, heading; uint32_t used; };   // the coverage itself is in icon_px
+static IconMask icon_masks[ICONS_KEPT];
+static uint8_t *icon_px = nullptr;
+static int icons_kept = 0;
 static uint32_t icon_clock = 0;
 
-static void fillMask(IconMask &m, const Tri *t, int n, float size, float track_deg) {
-  memset(m.a, 0, sizeof m.a);
+void keepIconsIn(uint8_t *mem, int icons) {
+  icon_px = mem;
+  icons_kept = icons < ICONS_KEPT ? icons : ICONS_KEPT;
+  memset(icon_masks, 0, sizeof icon_masks);
+}
+
+static void fillMask(uint8_t *out, const Tri *t, int n, float size, float track_deg) {
+  memset(out, 0, ICON_BYTES);
   const float ang = track_deg * PI_F / 180.0f, co = cosf(ang) * size, si = sinf(ang) * size, mid = ICON / 2;
   static const float off[2] = {0.25f, 0.75f};
   for (int i = 0; i < n; i++) {
@@ -422,7 +431,7 @@ static void fillMask(IconMask &m, const Tri *t, int n, float size, float track_d
                 s * ((ax - cx) * (qy - cy) - (ay - cy) * (qx - cx)) >= 0) hit++;
           }
         int a = hit * 255 / 4;
-        if (a > m.a[y * ICON + x]) m.a[y * ICON + x] = (uint8_t)a;   // triangles overlap: keep the most covered
+        if (a > out[y * ICON + x]) out[y * ICON + x] = (uint8_t)a;   // triangles overlap: keep the most covered
       }
   }
 }
@@ -433,22 +442,30 @@ HOT static void drawTris(Canvas &c, const Tri *t, int n, float x, float y, float
   uint8_t heading = (uint8_t)(((int)lroundf(track_deg / 2.0f) % 180 + 180) % 180);
   uint32_t sum = mixIn(mixIn(mixIn(22, (uint32_t)(uintptr_t)t), (uint32_t)size << 24 | (uint32_t)heading << 16 | col), (uint32_t)iy << 16 ^ (uint32_t)ix);
   if (c.skip(ix, iy, ix + ICON - 1, iy + ICON - 1, sum)) return;
+  if (!icon_px) {                                         // nobody gave us memory for them: keep a few in our own
+    static uint8_t own[8 * ICON_BYTES];
+    keepIconsIn(own, 8);
+  }
   IconMask *m = nullptr, *oldest = &icon_masks[0];
-  for (IconMask &e : icon_masks) {
+  for (int i = 0; i < icons_kept; i++) {
+    IconMask &e = icon_masks[i];
     if (e.tris == t && e.size == (uint8_t)size && e.heading == heading) { m = &e; break; }
     if (e.used < oldest->used) oldest = &e;
   }
   if (!m) {
     m = oldest;
     m->tris = t; m->size = (uint8_t)size; m->heading = heading;
-    fillMask(*m, t, n, size, heading * 2.0f);
+    fillMask(icon_px + (m - icon_masks) * ICON_BYTES, t, n, size, heading * 2.0f);
   }
   m->used = ++icon_clock;
-  for (int my = 0; my < ICON; my++) {
+  const uint8_t *px = icon_px + (m - icon_masks) * ICON_BYTES;
+  int reach = (int)(size * 1.25f) + 2;                    // no silhouette has a point further out than this
+  if (reach > ICON / 2) reach = ICON / 2;
+  for (int my = ICON / 2 - reach; my < ICON / 2 + reach; my++) {
     int py = iy + my;
     if (!c.hasRow(py)) continue;
-    const uint8_t *a = m->a + my * ICON;
-    for (int mx = 0; mx < ICON; mx++)
+    const uint8_t *a = px + my * ICON;
+    for (int mx = ICON / 2 - reach; mx < ICON / 2 + reach; mx++)
       if (a[mx]) c.blend(ix + mx, py, col, a[mx]);
   }
 }

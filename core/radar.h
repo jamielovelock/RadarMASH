@@ -110,6 +110,11 @@ struct ScopeCache {
   Blip blips[MAX_AIRCRAFT];                // filled in by a frame's first pass (see CellPlan) and used by every strip after it
 };
 
+// Optional: memory for the aircraft silhouettes already drawn, ICON_BYTES each. With fewer kept than there are aircraft
+// on the screen, the rest are drawn from scratch every frame, which is slow. Without this a few are kept.
+constexpr int ICON_BYTES = 32 * 32, ICONS_KEPT = MAX_AIRCRAFT + 32;
+void keepIconsIn(uint8_t *mem, int icons);
+
 constexpr float RADAR_RADIUS = 172.0f;    // outer range ring, in pixels
 constexpr float RANGES_KM[] = {10, 20, 40, 80, 160};   // the zoom levels a long press steps through
 constexpr float AUTO_RANGE_MAX_KM = 80;   // how far out "the range follows the nearest aircraft" looks
