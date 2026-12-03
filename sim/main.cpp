@@ -88,6 +88,7 @@ static void applyConfig() {
   bool was_live = live.enabled;
   bool moved = radar.home_lat != cfg.home_lat || radar.home_lon != cfg.home_lon;
   radar.set = cfg.set;
+  radar.set.units = cfg.units;
   radar.home_lat = cfg.home_lat; radar.home_lon = cfg.home_lon;
   radar.range_km = cfg.range_km;
   live.feed_url = cfg.feed_url; live.refresh_s = cfg.refresh_s; live.include_ground = cfg.include_ground;

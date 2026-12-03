@@ -31,7 +31,7 @@
 #include <esp_task_wdt.h>
 #include <esp_mac.h>
 #include <esp_wifi.h>
-#include <mbedtls/sha256.h>
+#include <psa/crypto.h>
 
 #include "admin_html.h"
 #include "alert.h"
@@ -945,7 +945,14 @@ static void hWifiStatus() {
 }
 
 // ---- firmware update over Wi-Fi: POST the raw image, as the stock firmware's updater takes it ----
-static struct { bool active, dry, failed, begun, ok; esp_ota_handle_t h; size_t total; String msg; mbedtls_sha256_context sha; uint8_t digest[32]; } ota;
+static struct {
+  bool active, dry, failed, begun, ok;
+  esp_ota_handle_t h;
+  size_t total;
+  String msg;
+  psa_hash_operation_t sha = PSA_HASH_OPERATION_INIT;
+  uint8_t digest[32];
+} ota;
 
 static void otaFail(const String &m) { if (!ota.failed) { ota.failed = true; ota.msg = m; } }
 static void otaRaw(bool dry) {                      // dry comes from the route: query arguments are not parsed yet at this point
@@ -956,7 +963,9 @@ static void otaRaw(bool dry) {                      // dry comes from the route:
     ota.active = true; ota.dry = dry; ota.failed = false; ota.begun = false; ota.ok = false; ota.total = 0; ota.msg = "";
     if (viaSetupAp()) otaFail("updates are not accepted over the setup hotspot");   // it is open: anyone nearby could be on it
     else if (!keyOk(api_key_now, server.header("X-Key").c_str())) otaFail("the control key is needed (send it as an X-Key header)");
-    mbedtls_sha256_init(&ota.sha); mbedtls_sha256_starts(&ota.sha, 0);
+    psa_status_t hash_status = psa_crypto_init();
+    if (hash_status != PSA_SUCCESS) otaFail("could not initialize SHA-256");
+    else if (psa_hash_setup(&ota.sha, PSA_ALG_SHA_256) != PSA_SUCCESS) otaFail("could not start SHA-256");
   } else if (r.status == RAW_WRITE) {
     if (ota.failed || !r.currentSize) return;
     if (ota.total == 0) {
@@ -972,11 +981,13 @@ static void otaRaw(bool dry) {                      // dry comes from the route:
     }
     if (ota.total + r.currentSize > other_p->size) return otaFail("image larger than slot");
     esp_task_wdt_reset();                             // a long upload is one long call from the main loop: it is alive
-    mbedtls_sha256_update(&ota.sha, r.buf, r.currentSize);
+    if (psa_hash_update(&ota.sha, r.buf, r.currentSize) != PSA_SUCCESS) return otaFail("could not update SHA-256");
     if (ota.begun) { esp_err_t e = esp_ota_write(ota.h, r.buf, r.currentSize); if (e != ESP_OK) return otaFail(String("esp_ota_write ") + esp_err_to_name(e)); }
     ota.total += r.currentSize;
   } else if (r.status == RAW_END) {
-    mbedtls_sha256_finish(&ota.sha, ota.digest); mbedtls_sha256_free(&ota.sha);
+    size_t digest_size = 0;
+    if (psa_hash_finish(&ota.sha, ota.digest, sizeof ota.digest, &digest_size) != PSA_SUCCESS || digest_size != sizeof ota.digest)
+      otaFail("could not finish SHA-256");
     if (ota.begun) {
       esp_err_t e = ota.failed ? (esp_ota_abort(ota.h), ESP_FAIL) : esp_ota_end(ota.h);     // esp_ota_end checks the image
       ota.begun = false;
@@ -987,7 +998,7 @@ static void otaRaw(bool dry) {                      // dry comes from the route:
     ota.ok = !ota.failed;
   } else {
     if (ota.begun) { esp_ota_abort(ota.h); ota.begun = false; }
-    mbedtls_sha256_free(&ota.sha);
+    psa_hash_abort(&ota.sha);
     otaFail("upload aborted");
   }
 }
@@ -1027,6 +1038,7 @@ static void applyConfig() {                         // caller holds the lock (or
   radar.pages = &pages;
   bool was_live = live_mode, moved = radar.home_lat != cfg.home_lat || radar.home_lon != cfg.home_lon;
   radar.set = cfg.set;
+  radar.set.units = cfg.units;
   radar.home_lat = cfg.home_lat; radar.home_lon = cfg.home_lon;
   radar.range_km = cfg.range_km;
   refresh_s = cfg.refresh_s; include_ground = cfg.include_ground; verify_certs = cfg.verify_certs;

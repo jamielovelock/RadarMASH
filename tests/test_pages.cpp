@@ -340,6 +340,14 @@ TEST(alert_controls_look_and_come_home) {
   CHECK(command("alert", "dance", r, w, 50, j, sizeof j) == Cmd::Bad);
 }
 
+TEST(metric_aircraft_conversions) {
+  CHECK(altitudeMeters(30000) == 9144);
+  CHECK(speedKmh(400) == 741);
+  CHECK(distanceMiles(40) == 25);
+  CHECK(!imperialUnits(Units::MetricKmh));
+  CHECK(imperialUnits(Units::Imperial));
+}
+
 TEST(control_key) {
   CHECK(keyOk("", nullptr) && keyOk("", "anything") && keyOk(nullptr, nullptr));
   CHECK(keyOk("hawkeye", "hawkeye"));

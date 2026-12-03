@@ -8,12 +8,19 @@
 #include "font.h"
 #include "logo.h"
 #include "map.h"
+#include <math.h>
 #include <stdint.h>
 
 namespace rm {
 
 // Which silhouette to draw. Chosen from what the data feed says about the aircraft.
 enum class Shape : uint8_t { Unknown, Light, Narrow, Wide, Heli, Military };
+enum class Units : uint8_t { MetricKmh, MetricMph, MetricKnots, Imperial, Count };   // C km/h, C mph, C knots, F mph
+
+inline bool imperialUnits(Units u) { return u == Units::Imperial; }
+inline int altitudeMeters(int altitude_ft) { return (int)lroundf(altitude_ft * 0.3048f); }
+inline int speedKmh(float speed_kt) { return (int)lroundf(speed_kt * 1.852f); }
+inline int distanceMiles(float distance_km) { return (int)lroundf(distance_km * 0.621371192f); }
 
 constexpr int TRAIL_POINTS = 16;
 
@@ -46,6 +53,7 @@ struct Aircraft {
 
 // Everything a user can switch on or off. The web settings page will read and write this.
 struct Settings {
+  Units units = Units::MetricKmh;
   bool sweep = true;          // rotating sweep and its trail
   bool rings = true;          // range rings and axes
   bool labels = true;         // callsign next to each aircraft

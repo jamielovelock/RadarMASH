@@ -58,7 +58,7 @@
     <div class="row"><span>Show now</span><button data-do="page=radar">Radar</button><button data-do="page=weather">Weather</button><button data-do="page=board">Airport board</button><button data-do="page=log">Overhead log</button><small id="pagenow"></small></div>
     <p class="hint">On the radar itself: press the button twice quickly for the next page, once to come back to the scope. Hold it to change range.</p>
     <div class="row"><span>Change page every</span><input type="number" min="0" max="3600" data-k="page_cycle_s"><small>seconds (0: only when asked)</small></div>
-    <div class="row"><span>Weather units</span><select data-k="units" data-num><option value="0">°C, km/h</option><option value="1">°C, mph</option><option value="2">°C, knots</option><option value="3">°F, mph</option></select></div>
+    <div class="row"><span>Display units</span><select data-k="units" data-num><option value="0">Metric (°C, km/h, m)</option><option value="1">Metric (°C, mph, m)</option><option value="2">Metric (°C, knots, m)</option><option value="3">Imperial (°F, mph, ft)</option></select></div>
     <div class="row"><span>Board airport</span><input type="text" data-k="board_airport" maxlength="4" spellcheck="false" placeholder="busiest seen" style="flex:0 0 9em"><small>the code routes show, such as LHR</small></div>
     <div class="row"><span>Overhead means</span><input type="number" min="0.5" max="50" step="0.5" data-k="overhead_km"><small>km or closer</small></div>
     <div class="row"><span>Notice these types</span><input type="text" data-k="visitor_types" maxlength="95" spellcheck="false"></div>
