@@ -541,7 +541,7 @@ namespace {
 struct Screen {
   Pixels shown = Pixels((size_t)SCREEN_W * SCREEN_H, 0xDEAD), strip[2];
   std::unique_ptr<CellPlan> plan{new CellPlan()};
-  uint32_t sums[CELLS_Y][CELLS_X] = {};
+  uint32_t sums[CELLS_Y][SLICES_X] = {};
   bool first = true;
   int turn = 0, drawn = 0;
   void frame(Radar &r) {
@@ -557,15 +557,13 @@ struct Screen {
       Canvas c(s.data(), cy * CELL_H, CELL_H);
       c.plan = plan.get();
       if (plan->dirty[cy]) r.draw(c);
-      for (int cx = 0; cx < CELLS_X; cx++) {
-        if (!(plan->dirty[cy] >> cx & 1)) continue;
-        drawn++;
-        uint32_t h = cellSum(s.data(), cx);                // sent only if its checksum changed, as on the device
-        if (!first && h == sums[cy][cx]) continue;
-        sums[cy][cx] = h;
+      for (int cx = 0; cx < CELLS_X; cx++) drawn += plan->dirty[cy] >> cx & 1;
+      Span spans[CELLS_X * 2];                             // only what changed is sent, as on the device
+      const int n = changedSpans(s.data(), plan->dirty[cy], sums[cy], first, spans);
+      CHECK(n <= CELLS_X * 2);
+      for (int i = 0; i < n; i++)
         for (int y = 0; y < CELL_H; y++)
-          memcpy(&shown[(size_t)(cy * CELL_H + y) * SCREEN_W + cx * CELL_W], &s[(size_t)y * SCREEN_W + cx * CELL_W], CELL_W * 2);
-      }
+          memcpy(&shown[(size_t)(cy * CELL_H + y) * SCREEN_W + spans[i].x0], &s[(size_t)y * SCREEN_W + spans[i].x0], (size_t)(spans[i].x1 - spans[i].x0 + 1) * 2);
     }
     first = false;
   }
@@ -574,12 +572,27 @@ struct Screen {
 
 TEST(changes_to_high_bits_do_not_cancel_out) {
   Pixels s((size_t)SCREEN_W * CELL_H, 0x3242);
-  const uint32_t before = cellSum(s.data(), 3);
+  const uint32_t before = sliceSum(s.data(), 15);
   for (int a = 1; a < CELL_H; a++) {                      // two pixels a shade or the top bit different
     Pixels p = s;
     p[3 * CELL_W + 1] ^= 0x8000; p[(size_t)a * SCREEN_W + 3 * CELL_W + 1] ^= 0x8000;
-    CHECK(cellSum(p.data(), 3) != before);
+    CHECK(sliceSum(p.data(), 15) != before);
   }
+}
+
+TEST(only_the_columns_that_changed_are_sent) {
+  Pixels s((size_t)SCREEN_W * CELL_H, 0x3242);
+  uint32_t sums[SLICES_X] = {};
+  Span out[CELLS_X * 2];
+  const uint32_t every = (1u << CELLS_X) - 1;
+  CHECK(changedSpans(s.data(), every, sums, true, out) == 1 && out[0].x0 == 0 && out[0].x1 == SCREEN_W - 1);
+  CHECK(changedSpans(s.data(), every, sums, false, out) == 0);
+  s[5 * SCREEN_W + 30] ^= 1; s[9 * SCREEN_W + 45] ^= 1;    // close together: one span, trimmed at both ends
+  CHECK(changedSpans(s.data(), every, sums, false, out) == 1 && out[0].x0 == 28 && out[0].x1 == 47);
+  s[30] ^= 1; s[200] ^= 1;                                 // far apart: two
+  CHECK(changedSpans(s.data(), every, sums, false, out) == 2 && out[0].x0 == 28 && out[0].x1 == 31 && out[1].x0 == 200 && out[1].x1 == 203);
+  s[59] ^= 1; s[65] ^= 1; s[80] ^= 1;                      // the cell in between was not drawn: not sent, nor crossed
+  CHECK(changedSpans(s.data(), every & ~(1u << 3), sums, false, out) == 2 && out[0].x0 == 56 && out[0].x1 == 59 && out[1].x0 == 80 && out[1].x1 == 83);
 }
 
 TEST(drawing_only_what_changed_gives_the_same_picture) {

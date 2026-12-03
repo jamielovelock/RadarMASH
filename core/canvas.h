@@ -35,8 +35,16 @@ constexpr int CELL_W = 20, CELL_H = 40, CELLS_X = SCREEN_W / CELL_W, CELLS_Y = S
 static inline uint32_t mixIn(uint32_t h, uint32_t v) { return (((h << 13) | (h >> 19)) ^ v) * 0x9E3779B1u; }
 uint32_t mixFloat(uint32_t h, float v);
 uint32_t mixBytes(uint32_t h, const void *p, size_t n);
-// A checksum of the pixels of one cell, in a strip a cell tall: has what it shows changed?
-uint32_t cellSum(const uint16_t *strip, int cx);
+
+// Which columns of a strip a cell tall have changed since they were last sent. Each slice, a few columns wide, has a
+// checksum. Starting a block costs the panel about as much as sending a few slices, so a small gap is sent as well.
+constexpr int SLICE_W = 4, SLICES_PER_CELL = CELL_W / SLICE_W, SLICES_X = SCREEN_W / SLICE_W, SPAN_GAP = 4;
+static_assert(CELL_W % SLICE_W == 0, "slices divide a cell evenly");
+struct Span { int16_t x0, x1; };                                // columns, inclusive
+uint32_t sliceSum(const uint16_t *strip, int sx);
+// Looks at the cells with a bit in `drawn` and brings `sums` (SLICES_X of them) up to date. Fills in out, which needs
+// room for CELLS_X * 2 spans, and returns how many there are. With `all`, everything drawn counts as changed.
+int changedSpans(const uint16_t *strip, uint32_t drawn, uint32_t *sums, bool all, Span *out);
 
 struct CellPlan {
   uint32_t now[CELLS_Y][CELLS_X], last[CELLS_Y][CELLS_X];

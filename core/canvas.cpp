@@ -30,13 +30,29 @@ HOT uint32_t mixBytes(uint32_t h, const void *p, size_t n) {
   for (; n; n--) h = mixIn(h, *b++);
   return h;
 }
-HOT uint32_t cellSum(const uint16_t *strip, int cx) {
+HOT uint32_t sliceSum(const uint16_t *strip, int sx) {
   uint32_t h = 2166136261u;
-  for (int y = 0; y < CELL_H; y++) {
-    const uint32_t *w = (const uint32_t *)(strip + y * SCREEN_W + cx * CELL_W);   // CELL_W pixels are CELL_W / 2 words
-    for (int i = 0; i < CELL_W / 2; i++) { h = (h ^ w[i]) * 0x9E3779B1u; h ^= h >> 15; }   // without the shift, changes to high bits can cancel out
+  const uint32_t *w = (const uint32_t *)(strip + sx * SLICE_W);      // SLICE_W pixels are two words
+  for (int y = 0; y < CELL_H; y++, w += SCREEN_W / 2) {
+    h = (h ^ w[0]) * 0x9E3779B1u; h ^= h >> 15;                      // without the shift, changes to high bits can cancel out
+    h = (h ^ w[1]) * 0x9E3779B1u; h ^= h >> 15;
   }
   return h;
+}
+HOT int changedSpans(const uint16_t *strip, uint32_t drawn, uint32_t *sums, bool all, Span *out) {
+  int n = 0, last = -1;                                              // last: the latest changed slice, if a span may still grow from it
+  for (int cx = 0; cx < CELLS_X; cx++) {
+    if (!(drawn >> cx & 1)) { last = -1; continue; }                 // rubbish in the strip here: a span may not cross it
+    for (int sx = cx * SLICES_PER_CELL; sx < (cx + 1) * SLICES_PER_CELL; sx++) {
+      const uint32_t h = sliceSum(strip, sx);
+      if (!all && h == sums[sx]) continue;
+      sums[sx] = h;
+      if (last < 0 || sx - last > SPAN_GAP + 1) out[n++].x0 = (int16_t)(sx * SLICE_W);
+      out[n - 1].x1 = (int16_t)((sx + 1) * SLICE_W - 1);
+      last = sx;
+    }
+  }
+  return n;
 }
 static uint32_t shape(uint32_t kind, Color c, int alpha, float a, float b, float d, float e = 0, float f = 0, float g = 0) {
   uint32_t h = mixIn(mixIn(kind, c), (uint32_t)alpha);

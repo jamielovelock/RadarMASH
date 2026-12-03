@@ -158,40 +158,30 @@ HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // c
 }
 
 // Only the parts of the screen that changed are sent: most of it is the same from one frame to the next, and sending
-// all 259 KB every time is what would limit the frame rate. The screen is divided into cells and a checksum of what each
-// one last showed is remembered; a cell is sent when its checksum changes. (Comparing against a full copy of the last
-// frame also works, but reading that copy back from PSRAM cost more than the sending it saved.)
+// all 259 KB every time is what would limit the frame rate. Each strip is divided into slices a few columns wide and a
+// checksum of what each one last showed is remembered; a slice is sent when its checksum changes (see changedSpans).
+// (Comparing against a full copy of the last frame also works, but reading that copy back from PSRAM cost more than the
+// sending it saved.)
 // The drawing works the same way one step earlier (see CellPlan): cells whose shapes have not changed are not even drawn,
 // and are passed over here. Those that were drawn are still compared, as a shape can move without changing a pixel.
-static const int CELL = CELL_W;                           // cells are CELL wide and one strip tall
 static_assert(CELL_H == BAND_ROWS, "a cell is one strip tall");
-static uint32_t cell_sum[SCREEN_H / BAND_ROWS][SCREEN_W / CELL];
+static uint32_t slice_sum[SCREEN_H / BAND_ROWS][SLICES_X];
 static bool send_all = true;
 static CellPlan plan;                                     // the main loop's; the sender is told what it needs in each job
 static uint32_t perf_plan_us = 0, perf_drawn_cells = 0;
-static uint32_t perf_draw_us = 0, perf_wait_us = 0, perf_diff_us = 0, perf_send_us = 0, perf_sent_px = 0, perf_frames = 0;
+static uint32_t perf_draw_us = 0, perf_wait_us = 0, perf_diff_us = 0, perf_send_us = 0, perf_sent_px = 0, perf_blocks = 0, perf_frames = 0;
 
 HOT static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   uint32_t t = micros();
-  uint32_t *sums = cell_sum[y0 / BAND_ROWS];
-  bool dirty[SCREEN_W / CELL];
-  for (int cx = 0; cx < SCREEN_W / CELL; cx++) {
-    dirty[cx] = false;
-    if (!(drawn >> cx & 1)) continue;
-    const uint32_t h = cellSum(band, cx);
-    dirty[cx] = send_all || h != sums[cx];
-    sums[cx] = h;
-  }
+  Span spans[CELLS_X * 2];
+  const int n = changedSpans(band, drawn, slice_sum[y0 / BAND_ROWS], send_all, spans);
   perf_diff_us += micros() - t;
   t = micros();
-  for (int cx = 0; cx < SCREEN_W / CELL;) {                // send each run of changed cells as one block
-    if (!dirty[cx]) { cx++; continue; }
-    int end = cx;
-    while (end + 1 < SCREEN_W / CELL && dirty[end + 1]) end++;
-    pushBlock(band, y0, cx * CELL, (end + 1) * CELL - 1);
-    perf_sent_px += (end - cx + 1) * CELL * BAND_ROWS;
-    cx = end + 1;
+  for (int i = 0; i < n; i++) {
+    pushBlock(band, y0, spans[i].x0, spans[i].x1);
+    perf_sent_px += (spans[i].x1 - spans[i].x0 + 1) * BAND_ROWS;
   }
+  perf_blocks += n;
   perf_send_us += micros() - t;
 }
 
@@ -202,7 +192,7 @@ HOT static void senderTask(void *) {
     pushBand(strips[job.buf], job.y0, job.drawn);
     xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
-      for (auto &row : cell_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
+      for (auto &row : slice_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
       frames_sent = frames_sent + 1;
       send_all = false;                                    // the whole screen has now been sent at least once
       // The loop feeds this task as fast as it can take it, so without a pause it might never stop running, the idle
@@ -1188,7 +1178,7 @@ static void hPerf() {
   uint32_t n = perf_frames ? perf_frames : 1;
   String j = String("{\"frames\":") + String(perf_frames) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) + ",\"diff_us\":" + String(perf_diff_us / n) +
              ",\"send_us\":" + String(perf_send_us / n) + ",\"sent_percent\":" + String(perf_sent_px / n * 100 / (SCREEN_W * SCREEN_H)) + ",\"frame_ms\":" + String(frame_ms) + "}";
-  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_frames = 0;
+  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = 0;
   server.send(200, "application/json", j);
 }
 
@@ -1214,7 +1204,7 @@ static void hBench() {
     if (i == 0) {
       while (frames_sent != frames_out) delay(1);
       picture = 2166136261u;
-      perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_frames = perf_plan_us = perf_drawn_cells = 0;
+      perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
       start = micros();
     }
     uint32_t t = 100000 + (i + 2) * 33;
@@ -1234,7 +1224,7 @@ static void hBench() {
   uint32_t wall = micros() - start;
   String j = String("{\"frames\":") + String(n) + ",\"frame_us\":" + String(wall / n) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
              ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) + ",\"drawn_cells\":" + String(perf_drawn_cells / n) +
-             ",\"sent_px\":" + String(perf_sent_px / n) + ",\"picture\":\"" + String(picture, HEX) + "\"}";
+             ",\"sent_px\":" + String(perf_sent_px / n) + ",\"blocks\":" + String(perf_blocks / n) + ",\"picture\":\"" + String(picture, HEX) + "\"}";
   radar = *kept;
   heap_caps_free(mem);
   server.send(200, "application/json", j);
