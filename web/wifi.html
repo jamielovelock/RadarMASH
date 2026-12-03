@@ -26,12 +26,12 @@
     <ul id="nets"><li><span>Looking…</span></li></ul>
   </section>
   <section>
-    <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false">
-    <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="off">
+    <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="new-password">
     <div class="row"><input type="checkbox" id="show"><label for="show" style="margin:0">show password</label></div>
     <button class="go" id="join">Join</button>
     <p id="msg"></p>
-    <p class="hint">The password is stored on the radar only. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
+    <p class="hint">The radar never sends its saved password back to this page. If a field is filled in, your browser may have autofilled it. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
   </section>
 </main>
 <script>
