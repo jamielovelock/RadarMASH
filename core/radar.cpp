@@ -471,14 +471,11 @@ static void drawIcon(Canvas &c, Shape shape, float x, float y, float track_deg, 
   }
 }
 
-static void drawTrail(Canvas &c, const Radar &r, const Aircraft &a, float x, float y, Color col) {
-  float px = x, py = y;
-  for (int i = 0; i < a.trail_len; i++) {
-    float tx, ty;
-    r.toScreen(a.trail_lat[i], a.trail_lon[i], tx, ty);
-    if (!inScope(tx, ty, 2)) break;
-    c.line(px, py, tx, ty, col, 200 - i * 190 / TRAIL_POINTS);   // fades with age
-    px = tx; py = ty;
+static void drawTrail(Canvas &c, const Blip &b) {
+  float px = b.x, py = b.y;
+  for (int i = 0; i < b.trail_n; i++) {
+    c.line(px, py, b.trail_x[i], b.trail_y[i], b.col, 200 - i * 190 / TRAIL_POINTS);   // fades with age
+    px = b.trail_x[i]; py = b.trail_y[i];
   }
 }
 
@@ -633,19 +630,51 @@ static void drawTag(Canvas &c, const Settings &set, const Aircraft &a, int bx, i
   if (data[0]) c.text(tx, ty, data, 1, COL_LABEL);
 }
 
-HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, float x, float y, bool sel, const int16_t *tag, const Logo *logo) {
-  const Settings &set = r.set;
+// Everything about an aircraft that is the same for every strip of a frame. The labels must have been placed.
+void Radar::workOut(const Aircraft &a, bool sel, Blip &b) const {
+  b.shown = project(a, b.x, b.y);
+  if (!b.shown) return;
   const bool emerg = isEmergencySquawk(a.squawk);                    // in distress: red, never faded, with a pulsing ring
-  Color col = emerg ? COL_EMERG : sel ? COL_SEL : a.shape == Shape::Military ? COL_MIL : COL_BLIP;
-  Color label = COL_LABEL, level = COL_TEXT_DIM;
-  if (set.fade && set.sweep && !sel && !emerg) {                               // the highlighted aircraft always stays bright
-    float f = sweepFade(x, y, r.sweep_deg);
-    col = dim(col, f); label = dim(label, f); level = dim(level, f);
+  b.col = emerg ? COL_EMERG : sel ? COL_SEL : a.shape == Shape::Military ? COL_MIL : COL_BLIP;
+  b.label = COL_LABEL; b.level = COL_TEXT_DIM;
+  if (set.fade && set.sweep && !sel && !emerg) {                     // the highlighted aircraft always stays bright
+    const float f = sweepFade(b.x, b.y, sweep_deg);
+    b.col = dim(b.col, f); b.label = dim(b.label, f); b.level = dim(b.level, f);
   }
-  if (set.trails) drawTrail(c, r, a, x, y, col);
-  // The icon, label and tag box all sit within this many rows of the aircraft. Outside that, this strip has nothing
-  // more of this aircraft, so skip the formatting and drawing (which adds up over nine strips and a full sky).
-  if (y + 90 < c.y0 || y - 90 >= c.y0 + c.rows) return;
+  const int x = (int)b.x, y = (int)b.y;
+  int x0 = x, y0 = y, x1 = x, y1 = y;
+  auto hold = [&](int ax, int ay, int bx, int by) {
+    if (ax < x0) x0 = ax;
+    if (ay < y0) y0 = ay;
+    if (bx > x1) x1 = bx;
+    if (by > y1) y1 = by;
+  };
+  b.trail_n = 0;
+  for (int i = 0; set.trails && i < a.trail_len; i++) {
+    float tx, ty;
+    toScreen(a.trail_lat[i], a.trail_lon[i], tx, ty);
+    if (!inScope(tx, ty, 2)) break;
+    b.trail_x[b.trail_n] = tx; b.trail_y[b.trail_n++] = ty;
+    hold((int)tx, (int)ty, (int)tx, (int)ty);
+  }
+  b.tx0 = (int16_t)(x0 - 4); b.ty0 = (int16_t)(y0 - 4); b.tx1 = (int16_t)(x1 + 5); b.ty1 = (int16_t)(y1 + 5);   // room for soft edges
+  x0 = x - 32; y0 = y - 32; x1 = x + 33; y1 = y + 33;                // the widest thing round an aircraft is the distress ring
+  if (sel && set.tag && tag_w_ > 0) hold(tag_x_, tag_y_, tag_x_ + tag_w_, tag_y_ + tag_h_);
+  else if (set.labels || sel) {                                      // a letter may lean out a little
+    const int w = Canvas::textWidth(a.callsign, 2), w2 = set.altitude ? 80 : 0;
+    hold(a.label_x - 8, a.label_y - 2, a.label_x + (w > w2 ? w : w2) + 8, a.label_y + lineHeight(2) + 2 + lineHeight(1) + 2);
+  }
+  b.x0 = (int16_t)x0; b.y0 = (int16_t)y0; b.x1 = (int16_t)x1; b.y1 = (int16_t)y1;
+}
+
+HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, const Logo *logo) {
+  // Drawing only what changed: pass over an aircraft that has nothing in the cells this strip needs.
+  if (b.trail_n && !(c.plan && c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0))) drawTrail(c, b);
+  if (c.plan ? c.skip(b.x0, b.y0, b.x1, b.y1, 0) : b.y1 < c.y0 || b.y0 >= c.y0 + c.rows) return;
+  const Settings &set = r.set;
+  const bool emerg = isEmergencySquawk(a.squawk);
+  const float x = b.x, y = b.y;
+  const Color col = b.col, label = b.label, level = b.level;
   drawIcon(c, set.shapes ? a.shape : Shape::Unknown, x, y, a.track_deg, col);
   if (sel) c.ring(x, y, 17, COL_SEL);
   if (emerg) c.ring(x, y, 20.0f + (float)(r.now_ms % 1000) * 0.008f, COL_EMERG);
@@ -729,16 +758,29 @@ HOT void Radar::draw(Canvas &c) const {
   c.text((int)CENTRE + 5, (int)(CENTRE - RADAR_RADIUS) + 6, label, 1, COL_TEXT_DIM);
   c.text((int)CENTRE - 11, (int)(CENTRE - RADAR_RADIUS) + 6, "N", 1, COL_TEXT_DIM);
 
-  layoutLabels();
+  // A strip drawn to a plan comes after a first pass over the very same frame, which has worked all this out already.
+  const bool worked_out = c.plan && cache;
+  if (!worked_out) layoutLabels();
+  Blip own;                                                          // without the cache there is nowhere to keep them
+  auto blip = [&](int i) -> const Blip & {
+    Blip &b = cache ? cache->blips[i] : own;
+    if (!worked_out) workOut(ac[i], i == selected, b);
+    return b;
+  };
   const int16_t tag[4] = {tag_x_, tag_y_, tag_w_, tag_h_};
-  float x, y;
-  for (int i = 0; i < count; i++)
-    if (i != selected && project(ac[i], x, y)) drawAircraft(c, *this, ac[i], x, y, false, tag, nullptr);
+  for (int i = 0; i < count; i++) {
+    if (i == selected) continue;
+    const Blip &b = blip(i);
+    if (b.shown) drawAircraft(c, *this, ac[i], b, false, tag, nullptr);
+  }
   c.disc(CENTRE, CENTRE, 2.5f, COL_SWEEP);
   drawClock(c, *this);
-  if (selected >= 0 && selected < count && project(ac[selected], x, y)) {
-    if (set.card) drawCard(c, set, ac[selected], y > CENTRE, tag_logo_);
-    drawAircraft(c, *this, ac[selected], x, y, true, tag, tag_logo_);
+  if (selected >= 0 && selected < count) {
+    const Blip &b = blip(selected);
+    if (b.shown) {
+      if (set.card) drawCard(c, set, ac[selected], b.y > CENTRE, tag_logo_);
+      drawAircraft(c, *this, ac[selected], b, true, tag, tag_logo_);
+    }
   }
   drawNotice(c, *this);
 }

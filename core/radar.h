@@ -89,14 +89,27 @@ bool *toggleByName(Settings &s, const char *name);      // nullptr if there is n
 // Optional speed-up, costing about 520 KB of memory. The parts of the scope that do not move (rings, axes, map) and the
 // bearing of every pixel are worked out once and kept, so each frame only has to add the sweep. Without it every frame
 // redoes the lot, which is correct but several times slower on the device.
+constexpr int MAX_AIRCRAFT = 64;
+
+// What is worked out about an aircraft for a frame, whichever strip is being drawn.
+struct Blip {
+  float x, y;                              // where it is on the screen
+  bool shown;                              // false if it is outside the outer ring
+  Color col, label, level;                 // icon, callsign and altitude, faded as the sweep has it
+  uint8_t trail_n;                         // points of its trail on the screen, the aircraft itself not counted
+  float trail_x[TRAIL_POINTS], trail_y[TRAIL_POINTS];
+  int16_t tx0, ty0, tx1, ty1;              // the trail stays within these corners (inclusive)
+  int16_t x0, y0, x1, y1;                  // and the icon, rings, label and tag box within these
+};
+
 struct ScopeCache {
   uint16_t bg[SCREEN_W * SCREEN_H];        // the still background, ready to copy
   uint16_t bearing[SCREEN_W * SCREEN_H];   // 0..65535 for 0..360 degrees clockwise from up
   uint32_t key = 0;                        // what bg was drawn for
   bool valid = false, bearings_done = false;
+  Blip blips[MAX_AIRCRAFT];                // filled in by a frame's first pass (see CellPlan) and used by every strip after it
 };
 
-constexpr int MAX_AIRCRAFT = 64;
 constexpr float RADAR_RADIUS = 172.0f;    // outer range ring, in pixels
 constexpr float RANGES_KM[] = {10, 20, 40, 80, 160};   // the zoom levels a long press steps through
 constexpr float AUTO_RANGE_MAX_KM = 80;   // how far out "the range follows the nearest aircraft" looks
@@ -138,6 +151,7 @@ struct Radar {
   bool project(const Aircraft &a, float &x, float &y) const;   // false if outside the outer ring
 
 private:
+  void workOut(const Aircraft &a, bool sel, Blip &b) const;
   void layoutLabels() const;                    // decides where every label and the tag box go, once per frame
   uint32_t range_auto_ms_ = 0;
   mutable uint32_t layout_key_ = 0;
