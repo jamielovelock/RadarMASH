@@ -26,12 +26,17 @@
     <ul id="nets"><li><span>Looking…</span></li></ul>
   </section>
   <section>
-    <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false">
-    <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="off">
+    <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="new-password">
     <div class="row"><input type="checkbox" id="show"><label for="show" style="margin:0">show password</label></div>
     <button class="go" id="join">Join</button>
     <p id="msg"></p>
-    <p class="hint">The password is stored on the radar only. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
+    <p class="hint">The radar never sends its saved password back to this page. If a field is filled in, your browser may have autofilled it. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
+  </section>
+  <section>
+    <strong>Saved network</strong>
+    <p class="hint">Forget the saved Wi-Fi network on the radar. This removes its stored credentials and restarts the setup hotspot; it does not reset other settings.</p>
+    <button id="forget">Forget saved Wi-Fi</button>
   </section>
 </main>
 <script>
@@ -59,6 +64,7 @@ async function watch() {
     if (s.state === 'joining') { say('Joining ' + s.ssid + '…'); setTimeout(watch, 1500); return; }
     $('#join').disabled = false;
     if (s.state === 'joined') say('Joined ' + s.ssid + '. The radar is now at http://' + s.ip + '/ (or http://radarmash.local/). Put this phone or computer back on that network to reach it.', 'good');
+    else if (s.state === 'save_failed') say('Joined ' + s.ssid + ', but the Wi-Fi settings could not be saved. They may not survive a restart; try again.', 'bad');
     else if (s.state === 'failed') say('Could not join ' + s.ssid + '. Check the password and try again.' + (s.kept ? ' The radar has gone back to ' + s.kept + '.' : ''), 'bad');
   } catch (e) { setTimeout(watch, 2000); }   // the radar changes channel while joining, which can drop this page for a moment
 }
@@ -74,6 +80,19 @@ $('#join').onclick = async () => {
     if (!r.ok) { say('The radar did not accept that. Check the name and password.', 'bad'); $('#join').disabled = false; return; }
   } catch (e) {}
   setTimeout(watch, 1500);
+};
+$('#forget').onclick = async () => {
+  if (!confirm('Forget the saved Wi-Fi credentials? The radar will start its setup hotspot.')) return;
+  $('#forget').disabled = true;
+  say('Removing saved Wi-Fi credentials…');
+  try {
+    const r = await fetch('/api/wifi/forget', {method:'POST'});
+    if (!r.ok) throw new Error('forget failed');
+    say('Saved Wi-Fi credentials removed. Connect to the radar setup hotspot to set up a network again.', 'good');
+  } catch (e) {
+    say('The connection was interrupted while changing Wi-Fi. Connect to the radar setup hotspot and check the saved network status.', 'bad');
+    $('#forget').disabled = false;
+  }
 };
 scan();
 </script>

@@ -60,6 +60,7 @@ static const uint32_t SPI_HZ = 80000000;
 static const int BAND_ROWS = 40;
 
 static WebServer server(80);
+static Preferences prefs;
 static Radar radar;
 static SemaphoreHandle_t radar_mu;                 // the feed task and the web handlers both touch the radar
 struct Lock { Lock() { xSemaphoreTake(radar_mu, portMAX_DELAY); } ~Lock() { xSemaphoreGive(radar_mu); } };
@@ -797,13 +798,39 @@ static bool portal = false, mdns_up = false;
 static char ap_name[24] = "RadarMASH-setup";
 static uint32_t wifi_ok_since = 0, wifi_lost_since = 0, wifi_retry_ms = 0, portal_hold_until = 0;
 static int scan_wait = 0;
+struct WifiCredentials { char ssid[33], password[65]; };
+static bool wifi_legacy_config = false;
 static struct {
-  enum State { IDLE, JOINING, JOINED, FAILED } state = IDLE;
+  enum State { IDLE, JOINING, JOINED, FAILED, SAVE_FAILED } state = IDLE;
   char ssid[33] = "", kept[33] = "";
   uint32_t started = 0;
   wifi_config_t old, wanted;                        // what to go back to if the new details do not work, and the new details
   bool had_old = false;
 } join_req;
+
+static bool loadWifiCredentials(WifiCredentials &credentials) {
+  memset(&credentials, 0, sizeof credentials);
+  if (prefs.getBytesLength("wifi") != sizeof credentials ||
+      prefs.getBytes("wifi", &credentials, sizeof credentials) != sizeof credentials ||
+      !credentials.ssid[0] || !memchr(credentials.ssid, 0, sizeof credentials.ssid) ||
+      !memchr(credentials.password, 0, sizeof credentials.password)) {
+    memset(&credentials, 0, sizeof credentials);
+    return false;
+  }
+  return true;
+}
+
+static bool storeWifiCredentials(const wifi_config_t &config) {
+  WifiCredentials wanted = {};
+  memcpy(wanted.ssid, config.sta.ssid, sizeof config.sta.ssid);
+  memcpy(wanted.password, config.sta.password, sizeof config.sta.password);
+  bool stored = prefs.putBytes("wifi", &wanted, sizeof wanted) == sizeof wanted;
+  WifiCredentials check = {};
+  stored = stored && loadWifiCredentials(check) && memcmp(&check, &wanted, sizeof wanted) == 0;
+  memset(&wanted, 0, sizeof wanted);
+  memset(&check, 0, sizeof check);
+  return stored;
+}
 
 // New Wi-Fi details are tried from memory only. They are written to the device's store only once they have worked, so
 // a wrong password or a mistyped name can never replace details that do work. (An earlier version stored first and
@@ -818,6 +845,12 @@ static void tryWifi(const wifi_config_t &c, bool remember) {
 }
 
 static bool savedWifi(char *ssid_out) {             // does the device already know a network?
+  WifiCredentials credentials = {};
+  if (loadWifiCredentials(credentials)) {
+    if (ssid_out) strlcpy(ssid_out, credentials.ssid, sizeof credentials.ssid);
+    memset(&credentials, 0, sizeof credentials);
+    return true;
+  }
   wifi_config_t wc = {};
   if (esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK || !wc.sta.ssid[0]) return false;
   if (ssid_out) { memcpy(ssid_out, wc.sta.ssid, 32); ssid_out[32] = 0; }
@@ -860,12 +893,23 @@ static void wifiTick(uint32_t now) {
     if (!wifi_lost_since) wifi_lost_since = now | 1;
     wifi_ok_since = 0;
   }
+  if (wifi_legacy_config && up) {
+    wifi_config_t legacy = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &legacy) == ESP_OK) storeWifiCredentials(legacy);
+    memset(&legacy, 0, sizeof legacy);
+    wifi_legacy_config = false;
+  }
   if (join_req.state == join_req.JOINING) {
     if (up) {
-      join_req.state = join_req.JOINED;
-      esp_wifi_set_storage(WIFI_STORAGE_FLASH);                            // it works: now remember it
-      esp_wifi_set_config(WIFI_IF_STA, &join_req.wanted);
+      bool stored = storeWifiCredentials(join_req.wanted);
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
+      if (stored) join_req.state = join_req.JOINED;
+      else {
+        join_req.state = join_req.SAVE_FAILED;
+        if (join_req.had_old) tryWifi(join_req.old, true);
+        else { esp_wifi_disconnect(); esp_wifi_set_storage(WIFI_STORAGE_FLASH); }
+        wifi_retry_ms = now;
+      }
     } else if (now - join_req.started > 20000) {
       join_req.state = join_req.FAILED;
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
@@ -923,7 +967,16 @@ static void hWifiJoin() {
   String body = server.arg("plain");
   char ssid[33], pass[65];
   if (!parseWifiRequest(body.c_str(), body.length(), ssid, pass)) { server.send(400, "application/json", "{\"error\":\"bad request\"}"); return; }
-  join_req.had_old = esp_wifi_get_config(WIFI_IF_STA, &join_req.old) == ESP_OK && join_req.old.sta.ssid[0] != 0;
+  WifiCredentials previous = {};
+  join_req.had_old = loadWifiCredentials(previous);
+  if (join_req.had_old) {
+    memset(&join_req.old, 0, sizeof join_req.old);
+    memcpy(join_req.old.sta.ssid, previous.ssid, sizeof join_req.old.sta.ssid);
+    memcpy(join_req.old.sta.password, previous.password, sizeof join_req.old.sta.password);
+  } else {
+    join_req.had_old = esp_wifi_get_config(WIFI_IF_STA, &join_req.old) == ESP_OK && join_req.old.sta.ssid[0] != 0;
+  }
+  memset(&previous, 0, sizeof previous);
   join_req.kept[0] = 0;
   if (join_req.had_old) { memcpy(join_req.kept, join_req.old.sta.ssid, 32); join_req.kept[32] = 0; }
   memcpy(join_req.ssid, ssid, sizeof join_req.ssid);
@@ -936,12 +989,35 @@ static void hWifiJoin() {
   delay(100);                                                              // let the reply out before the radio moves
   tryWifi(join_req.wanted, false);                                         // from memory only, until it has worked
 }
+static void hWifiForget() {
+  touch();
+  wifi_config_t empty = {};
+  bool app_cleared = !prefs.isKey("wifi") || prefs.remove("wifi");
+  esp_err_t storage_result = esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+  esp_err_t driver_result = storage_result == ESP_OK ? esp_wifi_set_config(WIFI_IF_STA, &empty) : storage_result;
+  memset(&empty, 0, sizeof empty);
+  if (!app_cleared || driver_result != ESP_OK) {
+    server.send(500, "application/json", "{\"error\":\"could not clear saved Wi-Fi credentials\"}");
+    return;
+  }
+  memset(&join_req.old, 0, sizeof join_req.old);
+  memset(&join_req.wanted, 0, sizeof join_req.wanted);
+  memset(join_req.ssid, 0, sizeof join_req.ssid);
+  memset(join_req.kept, 0, sizeof join_req.kept);
+  join_req.had_old = false;
+  join_req.state = join_req.IDLE;
+  wifi_legacy_config = false;
+  server.send(200, "application/json", "{\"ok\":true,\"ap\":\"setup hotspot\"}");
+  delay(100);
+  esp_wifi_disconnect();
+  startPortal();
+}
 static void hWifiStatus() {
-  static const char *names[] = {"idle", "joining", "joined", "failed"};
+  static const char *names[] = {"idle", "joining", "joined", "failed", "save_failed"};
   char a[80], b[80];
   jsonEscape(join_req.ssid, a, sizeof a); jsonEscape(join_req.kept, b, sizeof b);
   server.send(200, "application/json", String("{\"state\":\"") + names[join_req.state] + "\",\"ssid\":\"" + a + "\",\"ip\":\"" + WiFi.localIP().toString() +
-                                         "\",\"kept\":\"" + (join_req.state == join_req.FAILED ? b : "") + "\"}");
+                                         "\",\"kept\":\"" + (join_req.state == join_req.FAILED || join_req.state == join_req.SAVE_FAILED ? b : "") + "\"}");
 }
 
 // ---- firmware update over Wi-Fi: POST the raw image, as the stock firmware's updater takes it ----
@@ -1009,7 +1085,6 @@ static void hOtaDone() {
 // One Config holds everything the settings page can change. It is saved as JSON in the device's key-value store (NVS),
 // under RadarMASH's own name, a few seconds after the last change so a dragged slider is one write, not fifty.
 static Config cfg;
-static Preferences prefs;
 static bool cfg_dirty = false;
 static uint32_t cfg_dirty_ms = 0;
 static uint32_t fps = 0;
@@ -1286,15 +1361,19 @@ void setup() {
   pinMode(PIN_BTN, INPUT_PULLUP);
 
   WiFi.mode(WIFI_STA);
+  esp_wifi_set_storage(WIFI_STORAGE_FLASH);                 // read saved credentials from flash on every boot
   WiFi.setHostname("radarmash");
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
   snprintf(ap_name, sizeof ap_name, "RadarMASH-%02X%02X", mac[4], mac[5]);
-  bool have_wifi = savedWifi(nullptr);
-  if (have_wifi) WiFi.begin();                                 // the network the device already knows
+  WifiCredentials credentials = {};
+  bool have_wifi = loadWifiCredentials(credentials);
+  if (have_wifi) WiFi.begin(credentials.ssid, credentials.password);
+  else if (savedWifi(nullptr)) { WiFi.begin(); have_wifi = wifi_legacy_config = true; }
 #ifdef WIFI_SSID
   else { WiFi.begin(WIFI_SSID, WIFI_PASS); have_wifi = true; }   // development build with details compiled in
 #endif
+  memset(&credentials, 0, sizeof credentials);
 
   panelInit();
   free_q = xQueueCreate(2, sizeof(uint8_t)); work_q = xQueueCreate(2, sizeof(StripJob));
@@ -1348,6 +1427,7 @@ void setup() {
   server.on("/api/wifi/scan", KEYED_UNLESS_SETUP(hWifiScan));
   server.on("/api/wifi/status", KEYED_UNLESS_SETUP(hWifiStatus));
   server.on("/api/wifi", HTTP_POST, KEYED_UNLESS_SETUP(hWifiJoin));
+  server.on("/api/wifi/forget", HTTP_POST, KEYED_UNLESS_SETUP(hWifiForget));
   server.on("/api/wifi/portal", HTTP_POST, KEYED(hWifiPortal));
   server.on("/api/keep", HTTP_POST, KEYED(hKeep));
   server.on("/api/trial-again", HTTP_POST, KEYED(hTrialAgain));
