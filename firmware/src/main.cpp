@@ -321,18 +321,57 @@ static bool verify_certs = true;
 static WiFiClient plain_client;
 static void secure(WiFiClientSecure &c) { if (verify_certs) c.useBuiltinCACertBundle(); else c.setInsecure(); }
 
+// Starting a secure connection is a lot of work, and the feed is asked every few seconds, so the last connection is kept
+// and used again if the next request is to the same site. There is memory for only one: it is closed before another is
+// opened. Only the feed task uses it. Anything else that needs the memory sets link_wanted and waits for link_open to clear.
+struct Link { WiFiClientSecure tls; HTTPClient http; String site; bool verify; };
+static Link *kept_link = nullptr;
+static volatile bool link_open = false, link_wanted = false;
+static int links_opened = 0, links_reused = 0;
+
+static void closeLink() {
+  if (kept_link) { kept_link->tls.stop(); delete kept_link; kept_link = nullptr; }
+  link_open = false;
+}
+
+// Sends a request and returns the HTTP code, or less than 1 if there was no answer. The caller reads all of the reply and
+// then calls doneLink(true), or doneLink(false) if it did not: what is left of one reply must not be taken for the next.
+static int getLink(const String &url) {
+  int slash = url.indexOf('/', url.indexOf("://") + 3);
+  String site = slash < 0 ? url : url.substring(0, slash);
+  bool secured = url.startsWith("https://");
+  for (;;) {
+    bool again = kept_link && kept_link->site == site && kept_link->verify == verify_certs && kept_link->http.connected();
+    if (!again) {
+      closeLink();
+      kept_link = new Link();
+      link_open = true;
+      kept_link->site = site; kept_link->verify = verify_certs;
+      secure(kept_link->tls);
+      kept_link->http.setReuse(secured);
+      links_opened++;
+    } else links_reused++;
+    HTTPClient &http = kept_link->http;
+    http.setUserAgent(USER_AGENT);
+    http.setConnectTimeout(8000); http.setTimeout(8000);
+    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client, url)) ? http.GET() : -100;
+    if (code > 0 || !again) return code;
+    closeLink();                                     // the site had closed the kept one: once more, with a new one
+  }
+}
+static void doneLink(bool all_read) {
+  if (!kept_link) return;
+  kept_link->http.end();
+  if (!all_read || !kept_link->site.startsWith("https://") || !kept_link->http.connected()) closeLink();
+}
+
 static bool httpsGet(const String &url, String &body) {
-  WiFiClientSecure client;
-  secure(client);
-  HTTPClient http;
-  http.setUserAgent(USER_AGENT);
-  http.setConnectTimeout(8000); http.setTimeout(8000);
-  if (!(url.startsWith("https://") ? http.begin(client, url) : http.begin(plain_client, url))) return false;
-  int code = http.GET();
+  int code = getLink(url);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
-  if (ok) body = http.getString();
-  http.end();
-  return ok && body.length() > 0;
+  if (ok) body = kept_link->http.getString();
+  ok = ok && body.length() > 0;
+  doneLink(ok);
+  return ok;
 }
 
 static void pollFeed() {
@@ -620,14 +659,9 @@ static int pngLine(PNGDRAW *d) {
 }
 
 static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
-  WiFiClientSecure client;
-  secure(client);
-  HTTPClient http;
-  http.setUserAgent(USER_AGENT);
-  http.setConnectTimeout(8000); http.setTimeout(8000);
-  if (!(url.startsWith("https://") ? http.begin(client, url) : http.begin(plain_client, url))) return false;
   bool ok = false;
-  if (http.GET() == 200) {
+  if (getLink(url) == 200) {
+    HTTPClient &http = kept_link->http;
     len = http.getSize();
     if (len > 0 && len <= 300000 && (data = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM)) != nullptr) {
       // Read until it is all here. A tile arrives in bursts, so a single read with the stream's short timeout gives up early.
@@ -644,7 +678,7 @@ static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
       if (!ok) { heap_caps_free(data); data = nullptr; }
     }
   }
-  http.end();
+  doneLink(ok);
   return ok;
 }
 
@@ -819,11 +853,14 @@ static void feedTask(void *) {
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
   for (;;) {
     uint32_t began = millis();
+    if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
     if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
     if (fresh && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupOneRoute(); }
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
-    vTaskDelay(pdMS_TO_TICKS(took < every ? every - took : 200));
+    if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
+    uint32_t rest = took < every ? every - took : 200;
+    for (uint32_t from = millis(); millis() - from < rest && !link_wanted; ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
   }
 }
 
@@ -1200,6 +1237,7 @@ static void hStatus() {
   j += ",\"map\":" + String(radar.map ? "true" : "false") + ",\"map_zoom\":" + String(map_front ? map_front->zoom : -1);
   j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
   j += ",\"time_set\":" + String(time(nullptr) > 1700000000 ? "true" : "false") + ",\"verify_certs\":" + String(verify_certs ? "true" : "false");
+  j += ",\"links_opened\":" + String(links_opened) + ",\"links_reused\":" + String(links_reused);
   j += ",\"logos\":" + String(logos_loaded) + ",\"logos_missing\":" + String(logos_missing);
   j += ",\"fs\":" + String(fs_ok ? "true" : "false") + ",\"cache_files\":" + String(cache_files) + ",\"cache_kb\":" + String(cache_bytes / 1024) + ",\"cache_hits\":" + String(cache_hits);
   j += ",\"cache_writes\":" + String(cache_writes) + ",\"cache_evictions\":" + String(cache_evictions) + ",\"fs_free_kb\":" + String(fs_ok ? (unsigned)(fs_free_bytes / 1024) : 0);
@@ -1313,6 +1351,9 @@ static void hKeep() {                                // "keep this firmware": th
 // for this) and to one good one. With checking on, only the good one should connect.
 static void hTlsTest() {
   touch();
+  link_wanted = true;                                // there is memory for one secure connection at a time
+  bool watched = esp_task_wdt_delete(nullptr) == ESP_OK;    // one slow site can outlast the watchdog, which would restart the radar
+  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) delay(20);
   static const char *const sites[] = {"https://expired.badssl.com/", "https://self-signed.badssl.com/", "https://wrong.host.badssl.com/",
                                       "https://untrusted-root.badssl.com/", "https://tile.openstreetmap.org/0/0/0.png"};
   String j = String("{\"checking\":") + (verify_certs ? "true" : "false") + ",\"time_set\":" + (time(nullptr) > 1700000000 ? "true" : "false") + ",\"connected\":{";
@@ -1324,9 +1365,10 @@ static void hTlsTest() {
     http.setConnectTimeout(8000); http.setTimeout(8000);
     int code = http.begin(client, sites[i]) ? http.GET() : -100;
     http.end();
-    esp_task_wdt_reset();                             // several slow connections in one call from the main loop
     j += String(i ? "," : "") + "\"" + String(sites[i] + 8) + "\":" + (code > 0 ? "true" : "false");
   }
+  link_wanted = false;
+  if (watched) esp_task_wdt_add(nullptr);
   server.send(200, "application/json", j + "}}");
 }
 // "Start this firmware once more, still on trial." Points the boot selector at this image without confirming it, so
