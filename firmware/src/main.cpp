@@ -800,6 +800,7 @@ static DNSServer dns;
 static bool portal = false, mdns_up = false;
 static char ap_name[24] = "RadarMASH-setup";
 static uint32_t wifi_ok_since = 0, wifi_lost_since = 0, wifi_retry_ms = 0, portal_hold_until = 0;
+static uint32_t joined_told_ms = 0;                 // when the setup page was told that the join worked (0: not yet)
 static int scan_wait = 0;
 static struct {
   enum State { IDLE, JOINING, JOINED, FAILED } state = IDLE;
@@ -808,6 +809,16 @@ static struct {
   wifi_config_t old, wanted;                        // what to go back to if the new details do not work, and the new details
   bool had_old = false;
 } join_req;
+static volatile int join_refusals = 0;              // how firmly the network has turned the new password down: 10 is a no
+static void onWifiLost(arduino_event_id_t, arduino_event_info_t info) {
+  switch (info.wifi_sta_disconnected.reason) {      // which one a wrong password gives depends on the router
+    case WIFI_REASON_AUTH_FAIL: join_refusals = join_refusals + 10; break;           // a plain no
+    case WIFI_REASON_MIC_FAILURE: case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: join_refusals = join_refusals + 5; break;    // a wrong password, or once in a while a bad signal
+    case WIFI_REASON_AUTH_EXPIRE: join_refusals = join_refusals + 1; break;          // some routers: over and over, 25 times a second
+    default: break;
+  }
+}
 
 // New Wi-Fi details are tried from memory only. They are written to the device's store only once they have worked, so
 // a wrong password or a mistyped name can never replace details that do work. (An earlier version stored first and
@@ -818,7 +829,7 @@ static void tryWifi(const wifi_config_t &c, bool remember) {
   esp_wifi_set_storage(remember ? WIFI_STORAGE_FLASH : WIFI_STORAGE_RAM);
   wifi_config_t copy = c;
   esp_wifi_set_config(WIFI_IF_STA, &copy);
-  esp_wifi_connect();
+  if (c.sta.ssid[0]) esp_wifi_connect();
 }
 
 // Write details that have just worked to the device's store. The driver writes only what differs from the copy it has in
@@ -842,8 +853,16 @@ static bool savedWifi(char *ssid_out) {             // does the device already k
   return true;
 }
 
+static void showPortalNotes(bool show) {            // the setup instructions on the radar's own screen
+  boot_note[0] = note2[0] = note3[0] = 0;
+  if (!show) return;
+  snprintf(boot_note, sizeof boot_note, "%s", join_req.state == join_req.JOINING ? "joining Wi-Fi" : join_req.state == join_req.FAILED ? "could not join Wi-Fi" : "Wi-Fi setup");
+  snprintf(note2, sizeof note2, "join %s", ap_name);
+  snprintf(note3, sizeof note3, "then open " AP_IP);
+}
 static void startPortal() {
   if (portal) return;
+  WiFi.setAutoReconnect(false);                     // looking for a network takes the radio off the hotspot, which can drop a phone: see wifiTick()
   WiFi.mode(WIFI_AP_STA);
   IPAddress ap_ip;
   ap_ip.fromString(AP_IP);
@@ -852,17 +871,18 @@ static void startPortal() {
   delay(100);
   dns.start(53, "*", WiFi.softAPIP());              // every name resolves here, which makes phones pop the page up
   portal = true;
-  snprintf(boot_note, sizeof boot_note, "Wi-Fi setup");
-  snprintf(note2, sizeof note2, "join %s", ap_name);
-  snprintf(note3, sizeof note3, "then open " AP_IP);
+  joined_told_ms = 0;
+  showPortalNotes(true);
 }
 static void stopPortal() {
   if (!portal) return;
   dns.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   portal = false;
-  boot_note[0] = note2[0] = note3[0] = 0;
+  if (join_req.state == join_req.FAILED) join_req.state = join_req.IDLE;
+  showPortalNotes(false);
 }
 // True for a request that came in over the setup hotspot rather than the home network.
 static bool viaSetupAp() { return portal && server.client().localIP() == WiFi.softAPIP(); }
@@ -871,31 +891,48 @@ static void wifiTick(uint32_t now) {
   bool up = WiFi.status() == WL_CONNECTED;
   if (portal) dns.processNextRequest();
   if (up) {
-    if (!wifi_ok_since) wifi_ok_since = now | 1;
+    if (!wifi_ok_since) {
+      wifi_ok_since = now | 1;
+      if (portal) showPortalNotes(false);                                  // joined: the hotspot stays up only until the page has heard
+    }
     wifi_lost_since = 0;
     if (!mdns_up) {
       mdns_up = MDNS.begin("radarmash");                                   // reachable as radarmash.local
       configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");             // certificates have dates, so the clock must be right
     }
   } else {
-    if (!wifi_lost_since) wifi_lost_since = now | 1;
+    if (!wifi_lost_since) {
+      wifi_lost_since = now | 1;
+      if (portal) showPortalNotes(true);                                   // lost again before the hotspot closed
+    }
     wifi_ok_since = 0;
   }
   if (join_req.state == join_req.JOINING) {
     if (up) {
       join_req.state = join_req.JOINED;
       rememberWifi(join_req.wanted);                                       // it works: now remember it
+      join_req.had_old = false;                                            // these are the details to go back to from now on
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
-    } else if (now - join_req.started > 20000) {
+    } else if (join_refusals >= 10 || (int32_t)(now - join_req.started) > 20000) {
       join_req.state = join_req.FAILED;
+      if (portal) {
+        WiFi.setAutoReconnect(false);
+        portal_hold_until = now + 5UL * 60UL * 1000UL;                     // time to type it again, even if the old network is back at once
+        showPortalNotes(true);
+      }
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
       if (join_req.had_old) tryWifi(join_req.old, true);                   // back to what worked (still in the store, untouched)
-      else { esp_wifi_disconnect(); esp_wifi_set_storage(WIFI_STORAGE_FLASH); }
+      else {                                                               // forget them, or the next try would take them for details that worked
+        wifi_config_t none = {};
+        tryWifi(none, false);
+        esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+      }
       wifi_retry_ms = now;
     }
     return;
   }
-  if (portal && up && now - wifi_ok_since > 45000 && (int32_t)(now - portal_hold_until) > 0) stopPortal();   // joined; the page has had time to say so
+  if (portal && up && joined_told_ms && (int32_t)(now - joined_told_ms) > 3000) stopPortal();   // joined, and the page has said so: done
+  if (portal && up && now - wifi_ok_since > 45000 && (int32_t)(now - portal_hold_until) > 0) stopPortal();   // back on a network with nobody told (the known one returned, or the page went away)
   if (!portal && !up && now - wifi_lost_since > 60000) startPortal();      // the network has gone: offer setup, keep trying
   if (portal && !up && WiFi.softAPgetStationNum() == 0 && now - wifi_retry_ms > 30000) {
     wifi_retry_ms = now;                                                   // nobody is using the hotspot: try the known network
@@ -943,17 +980,22 @@ static void hWifiJoin() {
   String body = server.arg("plain");
   char ssid[33], pass[65];
   if (!parseWifiRequest(body.c_str(), body.length(), ssid, pass)) { server.send(400, "application/json", "{\"error\":\"bad request\"}"); return; }
-  join_req.had_old = esp_wifi_get_config(WIFI_IF_STA, &join_req.old) == ESP_OK && join_req.old.sta.ssid[0] != 0;
+  if (join_req.state != join_req.JOINING)                                  // (while joining, the current details are the untried ones)
+    join_req.had_old = esp_wifi_get_config(WIFI_IF_STA, &join_req.old) == ESP_OK && join_req.old.sta.ssid[0] != 0;
   join_req.kept[0] = 0;
   if (join_req.had_old) { memcpy(join_req.kept, join_req.old.sta.ssid, 32); join_req.kept[32] = 0; }
   memcpy(join_req.ssid, ssid, sizeof join_req.ssid);
   join_req.started = millis(); join_req.state = join_req.JOINING;
+  joined_told_ms = 0;
+  if (portal) showPortalNotes(true);
   memset(&join_req.wanted, 0, sizeof join_req.wanted);
   memcpy(join_req.wanted.sta.ssid, ssid, strlen(ssid));
   memcpy(join_req.wanted.sta.password, pass, strlen(pass));
   memset(pass, 0, sizeof pass);
   server.send(200, "application/json", "{\"ok\":true}");
   delay(100);                                                              // let the reply out before the radio moves
+  WiFi.setAutoReconnect(true);
+  join_refusals = 0;
   tryWifi(join_req.wanted, false);                                         // from memory only, until it has worked
 }
 static void hWifiStatus() {
@@ -962,6 +1004,7 @@ static void hWifiStatus() {
   jsonEscape(join_req.ssid, a, sizeof a); jsonEscape(join_req.kept, b, sizeof b);
   server.send(200, "application/json", String("{\"state\":\"") + names[join_req.state] + "\",\"ssid\":\"" + a + "\",\"ip\":\"" + WiFi.localIP().toString() +
                                          "\",\"kept\":\"" + (join_req.state == join_req.FAILED ? b : "") + "\"}");
+  if (join_req.state == join_req.JOINED && !joined_told_ms && viaSetupAp()) joined_told_ms = millis() | 1;
 }
 
 // ---- firmware update over Wi-Fi: POST the raw image, as the stock firmware's updater takes it ----
@@ -1310,6 +1353,7 @@ void setup() {
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
   snprintf(ap_name, sizeof ap_name, "RadarMASH-%02X%02X", mac[4], mac[5]);
+  WiFi.onEvent(onWifiLost, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   bool have_wifi = savedWifi(nullptr);
   if (have_wifi) WiFi.begin();                                 // the network the device already knows
 #ifdef WIFI_SSID
