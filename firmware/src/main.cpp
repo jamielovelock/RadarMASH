@@ -94,6 +94,8 @@ static uint16_t strips[2][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   /
 static uint16_t turned[SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));      // a block as the panel wants it (sender task only)
 struct StripJob { uint8_t buf; int16_t y0; bool last; };
 static QueueHandle_t free_q, work_q;
+static volatile bool strips_out = false;                  // a frame is still being sent
+static uint32_t picture = 0;                              // running checksum of every frame sent, for the speed test
 
 // The panel is driven through the ESP-IDF SPI driver with DMA, which clocks a whole block out at the full 80 MHz. (The
 // Arduino SPI class feeds the hardware 64 bytes at a time and manages a little over half that.)
@@ -193,6 +195,8 @@ static void senderTask(void *) {
     pushBand(strips[job.buf], job.y0);
     xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
+      for (auto &row : cell_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
+      strips_out = false;
       send_all = false;                                    // the whole screen has now been sent at least once
       // The loop feeds this task as fast as it can take it, so without a pause it would never stop running, the idle
       // task on this core would starve, and the watchdog would reset the device. Give way briefly once a frame.
@@ -206,24 +210,10 @@ static void setBacklight(int v) {                  // 0..1023. The pin is active
   ledcWrite(PIN_BL, 1023 - brightness);
 }
 
-static void drawFrame(bool demo) {
-  static uint32_t last_start = 0;
-  uint32_t t0 = millis();
-  frame_ms = t0 - last_start; last_start = t0;             // time from one frame to the next, sending included
-  Lock lock;
-  if (demo) {
-    demoTraffic(radar, t0);
-    static uint32_t noted = 0;
-    if (t0 - noted > 2000) { noted = t0; pages.seen.note(radar, (long long)time(nullptr), t0); }
-  }
-  watch.tick(radar, t0, radar.set.alerts && live_mode);
-  visitors.tick(radar, t0, radar.set.visitors);
-  pageTick(radar, watch, page_cycle_s, t0);
-  pages.utc_offset_min = clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min;
-  radar.clock_min = (int16_t)clockMinutes((long long)time(nullptr), clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min);
-  radar.clock_utc = clock_auto && !zone_known;       // zone not found yet: UTC, marked Z
-  radar.tick(t0);
+// Draw the radar as it now stands and hand it to the sender, strip by strip. The caller holds the radar lock.
+static void renderFrame() {
   radar.prepare();
+  strips_out = true;
   for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
     uint8_t buf;
     uint32_t w = micros();
@@ -244,6 +234,26 @@ static void drawFrame(bool demo) {
     xQueueSend(work_q, &job, portMAX_DELAY);
   }
   frames++; perf_frames++;
+}
+
+static void drawFrame(bool demo) {
+  static uint32_t last_start = 0;
+  uint32_t t0 = millis();
+  frame_ms = t0 - last_start; last_start = t0;             // time from one frame to the next, sending included
+  Lock lock;
+  if (demo) {
+    demoTraffic(radar, t0);
+    static uint32_t noted = 0;
+    if (t0 - noted > 2000) { noted = t0; pages.seen.note(radar, (long long)time(nullptr), t0); }
+  }
+  watch.tick(radar, t0, radar.set.alerts && live_mode);
+  visitors.tick(radar, t0, radar.set.visitors);
+  pageTick(radar, watch, page_cycle_s, t0);
+  pages.utc_offset_min = clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min;
+  radar.clock_min = (int16_t)clockMinutes((long long)time(nullptr), clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min);
+  radar.clock_utc = clock_auto && !zone_known;       // zone not found yet: UTC, marked Z
+  radar.tick(t0);
+  renderFrame();
 }
 
 // ---- which firmware boots ----
@@ -1094,6 +1104,52 @@ static void hPerf() {
   server.send(200, "application/json", j);
 }
 
+// A repeatable speed test: made-up traffic, default settings and a fixed clock, drawn flat out, so every run draws the
+// same frames and two builds can be compared. "picture" is a checksum of every frame as sent: if it changes, the drawing
+// changed. Switches (sweep=0, traffic=0 and so on) show what each part costs. The screen shows the test while it runs.
+static void hBench() {
+  touch();
+  const int n = constrain(server.hasArg("frames") ? (int)server.arg("frames").toInt() : 360, 10, 1500);
+  const bool traffic = server.arg("traffic") != "0";
+  Lock lock;
+  void *mem = heap_caps_malloc(sizeof(Radar), MALLOC_CAP_SPIRAM);
+  if (!mem) { server.send(503, "text/plain", "no memory"); return; }
+  Radar *kept = new (mem) Radar(radar);
+  ScopeCache *cache = radar.cache;
+  radar.~Radar(); new (&radar) Radar();                    // in place: one is too big for the stack
+  radar.cache = cache;
+  radar.home_lat = 50; radar.home_lon = 0; radar.clock_min = 754;
+  for (int i = 0; i < TOGGLE_COUNT; i++) if (server.hasArg(TOGGLES[i].name)) radar.set.*TOGGLES[i].field = server.arg(TOGGLES[i].name) != "0";
+  uint32_t start = 0;
+  for (int i = -2; i < n; i++) {                           // two frames to settle, then the ones that count
+    if (i == 0) {
+      while (strips_out) delay(1);
+      picture = 2166136261u;
+      perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_frames = 0;
+      start = micros();
+    }
+    uint32_t t = 100000 + (i + 2) * 33;
+    if ((i + 2) % 150 == 0) {                              // a report every five seconds, gliding in between, as in life
+      demoTraffic(radar, 100000 + (t - 100000) / 20);      // (the demo flies at 20 times life)
+      for (int k = 0; k < radar.count; k++) {
+        Aircraft &a = radar.ac[k];
+        a.live = true; a.fix_lat = a.lat; a.fix_lon = a.lon; a.fix_ms = t;
+      }
+      if (!traffic) radar.count = 0;
+    }
+    radar.tick(t);
+    renderFrame();
+    esp_task_wdt_reset();
+  }
+  while (strips_out) delay(1);
+  uint32_t wall = micros() - start;
+  String j = String("{\"frames\":") + String(n) + ",\"frame_us\":" + String(wall / n) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
+             ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"sent_px\":" + String(perf_sent_px / n) + ",\"picture\":\"" + String(picture, HEX) + "\"}";
+  radar = *kept;
+  heap_caps_free(mem);
+  server.send(200, "application/json", j);
+}
+
 // Reading the status does not count as someone using the device: a page left open polling it must not hold off the
 // return to the other firmware. The first few fields are what the settings page shows; the rest is for diagnosis.
 static void hStatus() {
@@ -1365,6 +1421,7 @@ void setup() {
   server.on("/api/reboot", HTTP_POST, KEYED(hReboot));
   server.on("/reboot", KEYED(hReboot));
   server.on("/perf", hPerf);
+  server.on("/bench", KEYED(hBench));
   server.on("/psramtest", KEYED(hPsramTest));
   server.on("/tlstest", KEYED(hTlsTest));
   server.on("/stay", KEYED(hStay));
