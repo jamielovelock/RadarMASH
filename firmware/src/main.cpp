@@ -142,7 +142,7 @@ static void panelInit() {
 
 // The panel is mounted a quarter turn round: upright (x, y) is panel column 359 - y, panel row x. So an upright block of
 // rows and columns becomes a block of panel columns and rows, sent row by row, most-significant byte first.
-static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // columns x0..x1 of the strip starting at row y0
+HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // columns x0..x1 of the strip starting at row y0
   int n = 0;
   for (int x = x0; x <= x1; x++)
     for (int y = BAND_ROWS - 1; y >= 0; y--) turned[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
@@ -167,7 +167,7 @@ static CellPlan plan;                                     // the main loop's; th
 static uint32_t perf_plan_us = 0, perf_drawn_cells = 0;
 static uint32_t perf_draw_us = 0, perf_wait_us = 0, perf_diff_us = 0, perf_send_us = 0, perf_sent_px = 0, perf_frames = 0;
 
-static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
+HOT static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   uint32_t t = micros();
   uint32_t *sums = cell_sum[y0 / BAND_ROWS];
   bool dirty[SCREEN_W / CELL];
@@ -195,7 +195,7 @@ static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   perf_send_us += micros() - t;
 }
 
-static void senderTask(void *) {
+HOT static void senderTask(void *) {
   StripJob job;
   for (;;) {
     xQueueReceive(work_q, &job, portMAX_DELAY);
@@ -1139,6 +1139,7 @@ static void hBench() {
   radar.cache = cache;
   radar.home_lat = 50; radar.home_lon = 0; radar.clock_min = 754;
   for (int i = 0; i < TOGGLE_COUNT; i++) if (server.hasArg(TOGGLES[i].name)) radar.set.*TOGGLES[i].field = server.arg(TOGGLES[i].name) != "0";
+  if (server.hasArg("font")) radar.set.font = (uint8_t)max(0, fontIndex(server.arg("font").c_str()));
   uint32_t start = 0;
   for (int i = -2; i < n; i++) {                           // two frames to settle, then the ones that count
     if (i == 0) {

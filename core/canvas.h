@@ -11,6 +11,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The code that runs most goes in the device's fast memory, where it does not have to be fetched from flash.
+#ifdef ESP_PLATFORM
+#include <esp_attr.h>
+#define HOT IRAM_ATTR
+#else
+#define HOT
+#endif
+
 namespace rm {
 
 constexpr int SCREEN_W = 360, SCREEN_H = 360;

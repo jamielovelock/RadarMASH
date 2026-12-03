@@ -325,7 +325,7 @@ static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float 
 }
 
 // The fast way to draw the background: copy the kept picture and add the sweep trail with whole-number sums only.
-static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, float sweep_deg) {
+HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, float sweep_deg) {
   if (c.record) { recordScope(*c.record, cache, sweep, sweep_deg); return; }
   const uint32_t *trail = trailTable();
   const uint16_t sweep16 = (uint16_t)(int)(sweep_deg * (65536.0f / 360.0f));
@@ -427,7 +427,7 @@ static void fillMask(IconMask &m, const Tri *t, int n, float size, float track_d
   }
 }
 
-static void drawTris(Canvas &c, const Tri *t, int n, float x, float y, float track_deg, float size, Color col) {
+HOT static void drawTris(Canvas &c, const Tri *t, int n, float x, float y, float track_deg, float size, Color col) {
   int ix = (int)lroundf(x) - ICON / 2, iy = (int)lroundf(y) - ICON / 2;
   if (iy >= c.y0 + c.rows || iy + ICON <= c.y0) return;   // not in this strip
   uint8_t heading = (uint8_t)(((int)lroundf(track_deg / 2.0f) % 180 + 180) % 180);
@@ -633,7 +633,7 @@ static void drawTag(Canvas &c, const Settings &set, const Aircraft &a, int bx, i
   if (data[0]) c.text(tx, ty, data, 1, COL_LABEL);
 }
 
-static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, float x, float y, bool sel, const int16_t *tag, const Logo *logo) {
+HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, float x, float y, bool sel, const int16_t *tag, const Logo *logo) {
   const Settings &set = r.set;
   const bool emerg = isEmergencySquawk(a.squawk);                    // in distress: red, never faded, with a pulsing ring
   Color col = emerg ? COL_EMERG : sel ? COL_SEL : a.shape == Shape::Military ? COL_MIL : COL_BLIP;
@@ -707,7 +707,7 @@ static void drawNotice(Canvas &c, const Radar &r) {
   c.textCentred(180, ALERT_Y + 6 + lineHeight(2), r.alert2, 1, visitor ? rgb(255, 225, 170) : rgb(255, 200, 190));
 }
 
-void Radar::draw(Canvas &c) const {
+HOT void Radar::draw(Canvas &c) const {
   setFont(set.font);
   if (page != 0 && pages) {                                          // one of the other pages: see pages.cpp
     drawPage(c, *this, *pages);
