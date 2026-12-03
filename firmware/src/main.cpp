@@ -308,10 +308,11 @@ static bool include_ground = false;
 static Aircraft *fresh = nullptr;                   // the feed task's working list (in PSRAM when there is some)
 
 struct RouteEntry { char callsign[9]; RouteInfo info; bool known; uint32_t when_ms; };
-static RouteEntry route_cache[48];
+static const int ROUTES_KEPT = 96;                  // more than MAX_AIRCRAFT, or a full sky would be looked up over and over
+static RouteEntry *route_cache = nullptr;           // in PSRAM when there is some; only the feed task uses it
 static int route_next = 0;
 static RouteEntry *findRoute(const char *cs) {
-  for (RouteEntry &e : route_cache) if (e.callsign[0] && strcmp(e.callsign, cs) == 0) return &e;
+  for (int i = 0; i < ROUTES_KEPT; i++) if (route_cache[i].callsign[0] && strcmp(route_cache[i].callsign, cs) == 0) return &route_cache[i];
   return nullptr;
 }
 
@@ -424,62 +425,85 @@ static bool airportInfo(const char *icao, AirportEntry &out) {
   return true;
 }
 
-// One callsign per cycle. The first service's answer is used if it fits where the aircraft is; if it has none, or one
-// that does not fit, a second service is asked and its answer held to the same test. A route that fails is not shown:
-// no route is better than a wrong one.
-static void lookupOneRoute() {
-  char cs[9] = "";
-  double lat = 0, lon = 0; float track = 0; int climb = 0;
+// The first service's answer is used if it fits where the aircraft is; if it has none, or one that does not fit, a second
+// service is asked and its answer held to the same test. A route that fails is not shown: no route is better than a wrong
+// one. Connecting to a service takes seconds and each question after that a fraction of one, so several callsigns are
+// asked about at once. The second service waits for the next cycle, so that positions are never held up by both.
+struct RouteAsk { char cs[9]; double lat, lon; float track; int climb; RouteInfo info; bool rejected; };
+static const int ROUTES_AT_ONCE = 8;
+static const uint32_t ROUTES_MS = 8000;             // ask no more after this long: the positions are getting old
+static RouteAsk second_asks[ROUTES_AT_ONCE];
+static int second_count = 0;
+
+static void storeRoute(const RouteAsk &q) {
+  Lock lock;
+  RouteEntry *e = findRoute(q.cs);
+  if (!e) { e = &route_cache[route_next]; route_next = (route_next + 1) % ROUTES_KEPT; }
+  memcpy(e->callsign, q.cs, sizeof e->callsign); e->info = q.info; e->known = q.info.airline[0] || q.info.origin[0]; e->when_ms = millis();
+  if (!e->known) return;
+  for (int i = 0; i < radar.count; i++) {
+    Aircraft &a = radar.ac[i];
+    if (strcmp(a.callsign, q.cs) != 0) continue;
+    memcpy(a.airline, q.info.airline, sizeof a.airline); memcpy(a.origin, q.info.origin, sizeof a.origin); memcpy(a.dest, q.info.dest, sizeof a.dest);
+  }
+}
+
+static void askSecondService() {
+  uint32_t began = millis();
+  int done = 0;
+  for (; done < second_count && millis() - began < ROUTES_MS; done++) {
+    RouteAsk &q = second_asks[done];
+    String url = ROUTE_HEXDB, body;
+    url.replace("{callsign}", q.cs);
+    char o[5], d[5];
+    if (!httpsGet(url, body)) { second_count = 0; return; }                // network trouble: start again with these next cycle
+    if (parseHexdbRoute(body.c_str(), body.length(), o, d)) {
+      AirportEntry ao, ad;
+      if (airportInfo(o, ao) && airportInfo(d, ad)) {
+        RouteInfo second = q.info;
+        snprintf(second.origin, sizeof second.origin, "%s", ao.iata); snprintf(second.dest, sizeof second.dest, "%s", ad.iata);
+        second.o_lat = ao.lat; second.o_lon = ao.lon; second.d_lat = ad.lat; second.d_lon = ad.lon; second.have_pos = true;
+        if (routeFit(second, q.lat, q.lon, q.track, q.climb) == RouteFit::Fits) q.info = second;
+      }
+    }
+    { Lock lock; second_opinions++; routes_rejected += q.rejected; }
+    storeRoute(q);
+  }
+  second_count -= done;
+  for (int i = 0; i < second_count; i++) second_asks[i] = second_asks[done + i];
+}
+
+static void lookupRoutes() {
+  if (second_count) { askSecondService(); return; }
+  static RouteAsk asks[ROUTES_AT_ONCE];
+  int n = 0;
   {
     Lock lock;
-    for (int i = 0; i < radar.count; i++) {
+    for (int i = 0; i < radar.count && n < ROUTES_AT_ONCE; i++) {
       float x, y;
       const Aircraft &a = radar.ac[i];
       if (!lookupableCallsign(a.callsign) || !radar.project(a, x, y)) continue;
       RouteEntry *e = findRoute(a.callsign);
       if (e && (e->known || millis() - e->when_ms < 30UL * 60UL * 1000UL)) continue;
-      memcpy(cs, a.callsign, sizeof cs); lat = a.lat; lon = a.lon; track = a.track_deg; climb = a.climb_fpm;
-      break;
+      RouteAsk &q = asks[n++];
+      q = RouteAsk();
+      memcpy(q.cs, a.callsign, sizeof q.cs); q.lat = a.lat; q.lon = a.lon; q.track = a.track_deg; q.climb = a.climb_fpm;
     }
   }
-  if (!cs[0]) return;
-  String url = ROUTE_ADSBDB, body;
-  url.replace("{callsign}", cs);
-  RouteInfo info;
-  RouteResult res = httpsGet(url, body) ? parseRoute(body.c_str(), body.length(), info) : RouteResult::Bad;
-  body = String();
-  if (res == RouteResult::Bad) { Lock lock; lookups++; return; }           // network trouble: ask again next cycle
-
-  bool rejected = false, asked_second = false, retry = false;
-  if (res != RouteResult::Found || routeFit(info, lat, lon, track, climb) == RouteFit::DoesNotFit) {
-    rejected = res == RouteResult::Found;
-    asked_second = true;
-    info.origin[0] = info.dest[0] = 0; info.have_pos = false;              // keep the airline name, drop the route
-    String url2 = ROUTE_HEXDB, body2;
-    url2.replace("{callsign}", cs);
-    char o[5], d[5];
-    if (!httpsGet(url2, body2)) retry = true;
-    else if (parseHexdbRoute(body2.c_str(), body2.length(), o, d)) {
-      AirportEntry ao, ad;
-      if (airportInfo(o, ao) && airportInfo(d, ad)) {
-        RouteInfo second = info;
-        snprintf(second.origin, sizeof second.origin, "%s", ao.iata); snprintf(second.dest, sizeof second.dest, "%s", ad.iata);
-        second.o_lat = ao.lat; second.o_lon = ao.lon; second.d_lat = ad.lat; second.d_lon = ad.lon; second.have_pos = true;
-        if (routeFit(second, lat, lon, track, climb) == RouteFit::Fits) info = second;
-      }
-    }
-  }
-  Lock lock;
-  lookups++; second_opinions += asked_second; routes_rejected += rejected;
-  if (retry) return;
-  RouteEntry *e = findRoute(cs);
-  if (!e) { e = &route_cache[route_next]; route_next = (route_next + 1) % (int)(sizeof route_cache / sizeof route_cache[0]); }
-  memcpy(e->callsign, cs, sizeof e->callsign); e->info = info; e->known = info.airline[0] || info.origin[0]; e->when_ms = millis();
-  if (!e->known) return;
-  for (int i = 0; i < radar.count; i++) {
-    Aircraft &a = radar.ac[i];
-    if (strcmp(a.callsign, cs) != 0) continue;
-    memcpy(a.airline, info.airline, sizeof a.airline); memcpy(a.origin, info.origin, sizeof a.origin); memcpy(a.dest, info.dest, sizeof a.dest);
+  uint32_t began = millis();
+  for (int i = 0; i < n && millis() - began < ROUTES_MS; i++) {
+    RouteAsk &q = asks[i];
+    String url = ROUTE_ADSBDB, body;
+    url.replace("{callsign}", q.cs);
+    bool answered = httpsGet(url, body);
+    RouteResult res = answered ? parseRoute(body.c_str(), body.length(), q.info) : RouteResult::Bad;
+    { Lock lock; lookups++; }
+    if (!answered) return;                                                 // network trouble: ask again next cycle
+    if (res == RouteResult::Bad) continue;
+    if (res == RouteResult::Found && routeFit(q.info, q.lat, q.lon, q.track, q.climb) != RouteFit::DoesNotFit) { storeRoute(q); continue; }
+    q.rejected = res == RouteResult::Found;
+    q.info.origin[0] = q.info.dest[0] = 0; q.info.have_pos = false;        // keep the airline name, drop the route
+    second_asks[second_count++] = q;
   }
 }
 
@@ -851,12 +875,13 @@ static void fetchOneLogo() {
 static void feedTask(void *) {
   fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
+  route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (;;) {
     uint32_t began = millis();
     if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
     if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
-    if (fresh && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupOneRoute(); }
+    if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
     uint32_t rest = took < every ? every - took : 200;
