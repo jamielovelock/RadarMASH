@@ -90,8 +90,10 @@ static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total
 // and hands it over; the sender task works out what changed, turns it for the panel and clocks it out over SPI while the
 // loop is already drawing the next strip.
 // Word-aligned: the checksum reads the strips a word at a time, and the SPI driver's DMA wants an aligned buffer.
-static uint16_t strips[2][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
-static uint16_t turned[SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));      // a block as the panel wants it (sender task only)
+static const int STRIPS = 3;                              // one being sent, one waiting, one being drawn
+static uint16_t strips[STRIPS][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
+static const int PIECE = 60;                              // columns turned and sent at a time
+static uint16_t turned[PIECE * BAND_ROWS] __attribute__((aligned(4)));         // a piece of a block as the panel wants it (sender task only)
 struct StripJob { uint8_t buf; int16_t y0; bool last; uint32_t drawn; };   // drawn: a bit for each cell that was
 static QueueHandle_t free_q, work_q;
 static volatile uint32_t frames_out = 0, frames_sent = 0;  // handed to the sender, and finished by it: equal when it is idle
@@ -143,14 +145,16 @@ static void panelInit() {
 // The panel is mounted a quarter turn round: upright (x, y) is panel column 359 - y, panel row x. So an upright block of
 // rows and columns becomes a block of panel columns and rows, sent row by row, most-significant byte first.
 HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // columns x0..x1 of the strip starting at row y0
-  int n = 0;
-  for (int x = x0; x <= x1; x++)
-    for (int y = BAND_ROWS - 1; y >= 0; y--) turned[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
   int c0 = SCREEN_H - BAND_ROWS - y0, c1 = SCREEN_H - 1 - y0;
   uint8_t cols[4] = {(uint8_t)(c0 >> 8), (uint8_t)c0, (uint8_t)(c1 >> 8), (uint8_t)c1};
   uint8_t rows[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
   panelCmd(0x2A, cols, 4); panelCmd(0x2B, rows, 4); panelCmd(0x2C, nullptr, 0);
-  spiOut((const uint8_t *)turned, (size_t)n * 2);
+  for (int x = x0; x <= x1;) {                             // the panel carries on where the last piece ended
+    int n = 0;
+    for (const int end = min(x + PIECE, x1 + 1); x < end; x++)
+      for (int y = BAND_ROWS - 1; y >= 0; y--) turned[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
+    spiOut((const uint8_t *)turned, (size_t)n * 2);
+  }
 }
 
 // Only the parts of the screen that changed are sent: most of it is the same from one frame to the next, and sending
@@ -201,9 +205,11 @@ HOT static void senderTask(void *) {
       for (auto &row : cell_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
       frames_sent = frames_sent + 1;
       send_all = false;                                    // the whole screen has now been sent at least once
-      // The loop feeds this task as fast as it can take it, so without a pause it would never stop running, the idle
-      // task on this core would starve, and the watchdog would reset the device. Give way briefly once a frame.
-      vTaskDelay(pdMS_TO_TICKS(2));
+      // The loop feeds this task as fast as it can take it, so without a pause it might never stop running, the idle
+      // task on this core would starve, and the watchdog would reset the device. Give way briefly, ten times a second:
+      // doing so every frame cost several frames a second.
+      static uint32_t paused = 0;
+      if (millis() - paused >= 100) { vTaskDelay(pdMS_TO_TICKS(2)); paused = millis(); }
     }
   }
 }
@@ -224,7 +230,9 @@ static void paint(Canvas &c) {
   if (note3[0]) c.textCentred(180, top + 44, note3, 2, rgb(230, 230, 230));
 }
 
+static bool still = false;                                 // nothing on the screen changed in the last frame
 static void renderFrame() {
+  still = true;
   radar.prepare();
   uint32_t p = micros();
   plan.begin();
@@ -234,6 +242,10 @@ static void renderFrame() {
   perf_plan_us += micros() - p;
   frames_out = frames_out + 1;
   for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
+    const uint32_t drawn = plan.dirty[y0 / BAND_ROWS];
+    const bool last = y0 + BAND_ROWS >= SCREEN_H;
+    if (drawn) still = false;
+    if (!drawn && !last) continue;                         // nothing to send; the last one also ends the frame
     uint8_t buf;
     uint32_t w = micros();
     xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
@@ -241,11 +253,10 @@ static void renderFrame() {
     uint32_t t = micros();
     Canvas c(strips[buf], y0, BAND_ROWS);
     c.plan = &plan;
-    const uint32_t drawn = plan.dirty[y0 / BAND_ROWS];
     if (drawn) paint(c);
     perf_drawn_cells += __builtin_popcount(drawn);
     perf_draw_us += micros() - t;
-    StripJob job{buf, (int16_t)y0, y0 + BAND_ROWS >= SCREEN_H, drawn};
+    StripJob job{buf, (int16_t)y0, last, drawn};
     xQueueSend(work_q, &job, portMAX_DELAY);
   }
   frames++; perf_frames++;
@@ -1370,8 +1381,8 @@ void setup() {
 #endif
 
   panelInit();
-  free_q = xQueueCreate(2, sizeof(uint8_t)); work_q = xQueueCreate(2, sizeof(StripJob));
-  for (uint8_t i = 0; i < 2; i++) xQueueSend(free_q, &i, 0);
+  free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS, sizeof(StripJob));
+  for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
   xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
   drawFrame(!live_mode);
@@ -1476,6 +1487,7 @@ void loop() {
   if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }
 
   drawFrame(!live_mode);
+  if (still) delay(5);                                       // no sense racing round, keeping the feed from the radar lock
 
   static uint32_t checked_ms = 0, frames_then = 0;
   static bool is_confirmed = false, armed_for_trial = false;
