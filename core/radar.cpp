@@ -16,7 +16,8 @@
 namespace rm {
 
 static const float PI_F = 3.14159265f;
-static const float TRAIL_DEG = 100.0f;
+static float TRAIL_DEG = 100.0f;                    // set from sweep_glow by trailTable()
+static float sweep_glow = 1.0f;                     // set from Settings::sweep_glow by prepare()
 static const uint32_t CYCLE_MS = 5000;
 
 static const Color COL_RING = rgb(0, 120, 60), COL_TEXT_DIM = rgb(0, 150, 80), COL_SWEEP = rgb(140, 255, 190);
@@ -249,7 +250,10 @@ static uint32_t scopeKey(const Radar &r, const MapImage *underlay) {
   return k ? k : 1;
 }
 
+static const uint32_t *trailTable();
 void Radar::prepare() {
+  sweep_glow = set.sweep_glow / 100.0f;
+  trailTable();                                                     // the trail length may have changed
   if (!cache) return;
   if (!cache->bearings_done) {
     for (int y = 0; y < SCREEN_H; y++)
@@ -274,18 +278,24 @@ void Radar::prepare() {
 // The three colours are spread out over 32 bits with a spare bit above each, so one addition does all three and any that
 // went over the top can be seen at a glance.
 static const uint32_t SPREAD = 0x07E0F81F;
-static const int TRAIL_STEPS = 233;
-static const float TRAIL_SHOWS_DEG = 83.0f;                // a little over TRAIL_STEPS, as the kept bearings are not exact
+static const int TRAIL_STEPS_MAX = 233;
+static int TRAIL_STEPS = TRAIL_STEPS_MAX;
+static float TRAIL_SHOWS_DEG = 83.0f;                      // a little over TRAIL_STEPS, as the kept bearings are not exact
 static const uint32_t *trailTable() {
-  static uint32_t table[TRAIL_STEPS + 1];             // the last adds nothing
-  static bool done = false;
-  if (!done) {
+  static uint32_t table[TRAIL_STEPS_MAX + 1];         // the last used adds nothing
+  static float done_for = -1;
+  if (done_for != sweep_glow) {                       // its length: sweep_glow of the full one
+    const float g = sweep_glow < 0 ? 0 : sweep_glow > 1 ? 1 : sweep_glow;
+    TRAIL_DEG = 100.0f * g;
+    TRAIL_STEPS = (int)lroundf(TRAIL_STEPS_MAX * g);
+    TRAIL_SHOWS_DEG = g >= 1 ? 83.0f : 83.0f * g + 1.0f;
+    for (int i = 0; i <= TRAIL_STEPS_MAX; i++) table[i] = 0;
     for (int i = 0; i < TRAIL_STEPS; i++) {
       float t = 1.0f - i * 360.0f / 1024.0f / TRAIL_DEG;
       uint32_t v = (uint8_t)(t * t * 120.0f);
       table[i] = (v / 80) << 11 | (v / 4) << 21 | v * 9 / 160;        // the scope's green tint
     }
-    done = true;
+    done_for = sweep_glow;
   }
   return table;
 }
@@ -319,7 +329,8 @@ struct Wedge {
 
 static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float sweep_deg) {
   p.touch(0, 0, SCREEN_W - 1, SCREEN_H - 1, mixIn(20, cache.key));
-  if (!sweep) return;
+  trailTable();
+  if (!sweep || !TRAIL_STEPS) return;
   const Wedge wedge(sweep_deg);
   const uint32_t h = mixFloat(21, sweep_deg);
   for (int top = 0; top < SCREEN_H; top += CELL_H) {
@@ -343,7 +354,8 @@ HOT static inline uint32_t trailed(uint32_t p, uint32_t add) {
   return (p | p >> 16) & 0xFFFF;
 }
 
-uint32_t scope_copy_cy = 0, scope_trail_cy = 0, scope_trail_px = 0;
+uint32_t scope_copy_cy = 0, scope_trail_cy = 0, scope_trail_px = 0, plan_layout_cy = 0, plan_work_cy = 0;
+uint32_t draw_trail_cy = 0, draw_icon_cy = 0, draw_label_cy = 0;
 
 // The fast way to draw the background: copy the kept picture and add the sweep trail with whole-number sums only.
 HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, float sweep_deg) {
@@ -366,7 +378,7 @@ HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, 
     const uint32_t t1 = CYCLES();
     scope_copy_cy += t1 - t0;
     int x0, x1;
-    if (!sweep || !need || !wedge.span(y, x0, x1)) continue;
+    if (!sweep || !TRAIL_STEPS || !need || !wedge.span(y, x0, x1)) continue;
     const uint16_t *bearing = cache.bearing + y * SCREEN_W;
     scope_trail_px += x1 - x0 + 1;
     for (int x = x0; x <= x1; x++) {                                // no tests: past the trail the table adds nothing
@@ -615,17 +627,23 @@ void Radar::layoutLabels() const {
     // top or bottom of the round screen)
     const int cand[8][2] = {{x + 16, y - h2}, {x - 16 - w, y - h2}, {x + 6, y - 15 - h}, {x + 6, y + 15}, {x - 6 - w, y - 15 - h}, {x - 6 - w, y + 15},
                             {x - w / 2, y + 15}, {x - w / 2, y - 15 - h}};
+    // Only boxes within reach of all eight places can add to a cost: list those once, not for every place.
+    static uint8_t near[MAX_AIRCRAFT * 2 + 3];
+    int n_near = 0;
+    if (set.declutter) {
+      const Box reach{x - 18 - w, y - 17 - h, x + 18 + w, y + 17 + h};
+      for (int q = 0; q < n_taken; q++) {
+        if (q < n_icons && taken[q].x0 == (int)sx[i] - 12 && taken[q].y0 == (int)sy[i] - 12) continue;   // its own icon
+        if (overlap(reach, taken[q])) near[n_near++] = (uint8_t)q;
+      }
+    }
     int best = -1, best_cost = 0;
     for (int t = 0; t < 9; t++) {
       int k = t == 0 ? (a.label_slot < 8 ? a.label_slot : 0) : t - 1;   // first where it was, then each in turn
       if (t > 0 && k == a.label_slot) continue;
       Box b{cand[k][0] - 1, cand[k][1] - 1, cand[k][0] + w + 1, cand[k][1] + h + 1};
       int cost = boxInScope(b, 4) ? 0 : 1000000;                     // off the glass is worse than any overlap
-      if (set.declutter)
-        for (int q = 0; q < n_taken; q++) {
-          if (q < n_icons && taken[q].x0 == (int)sx[i] - 12 && taken[q].y0 == (int)sy[i] - 12) continue;   // its own icon
-          cost += overlap(b, taken[q]);
-        }
+      for (int q = 0; q < n_near && !(best >= 0 && cost >= best_cost); q++) cost += overlap(b, taken[near[q]]);   // stop once it cannot win
       if (best < 0 || cost < best_cost) { best = k; best_cost = cost; }
       if (cost == 0) break;
       if (!set.declutter && t >= 2 && best_cost < 1000000) break;    // without tidying: right, else left, unless neither is on the glass
@@ -686,9 +704,11 @@ void Radar::workOut(const Aircraft &a, bool sel, Blip &b) const {
     if (by > y1) y1 = by;
   };
   b.trail_n = 0;
+  // Trail points are floats: take home off as a float and then the small rest, with no double maths (slow here) per point.
+  const float hla = (float)home_lat, hlo = (float)home_lon, rla = (float)(home_lat - hla), rlo = (float)(home_lon - hlo);
+  const float k = RADAR_RADIUS / range_km;
   for (int i = 0; set.trails && i < a.trail_len; i++) {
-    float tx, ty;
-    toScreen(a.trail_lat[i], a.trail_lon[i], tx, ty);
+    const float tx = CENTRE + ((a.trail_lon[i] - hlo) - rlo) * kx_ * k, ty = CENTRE - ((a.trail_lat[i] - hla) - rla) * 110.57f * k;
     if (!inScope(tx, ty, 2)) break;
     b.trail_x[b.trail_n] = tx; b.trail_y[b.trail_n++] = ty;
     hold((int)tx, (int)ty, (int)tx, (int)ty);
@@ -703,9 +723,24 @@ void Radar::workOut(const Aircraft &a, bool sel, Blip &b) const {
   b.x0 = (int16_t)x0; b.y0 = (int16_t)y0; b.x1 = (int16_t)x1; b.y1 = (int16_t)y1;
 }
 
+// As snprintf "%03d" (checked against it), without its cost: it ran for every strip an aircraft is in.
+static void fmt03(char *out, int v) {
+  char tmp[12];
+  unsigned u = v < 0 ? 0u - (unsigned)v : (unsigned)v;
+  int n = 0;
+  do { tmp[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+  if (v < 0) *out++ = '-';
+  for (int w = n + (v < 0); w < 3; w++) *out++ = '0';
+  while (n) *out++ = tmp[--n];
+  *out = 0;
+}
+
 HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, const Logo *logo) {
   // Drawing only what changed: pass over an aircraft that has nothing in the cells this strip needs.
+  uint32_t t = CYCLES();                                             // speed test: where strip time goes
+  auto lap = [&](uint32_t &acc) { const uint32_t n = CYCLES(); if (!c.record) acc += n - t; t = n; };
   if (b.trail_n && !(c.plan && c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0))) drawTrail(c, b);
+  lap(draw_trail_cy);
   if (c.plan ? c.skip(b.x0, b.y0, b.x1, b.y1, 0) : b.y1 < c.y0 || b.y0 >= c.y0 + c.rows) return;
   const Settings &set = r.set;
   const bool emerg = isEmergencySquawk(a.squawk);
@@ -714,6 +749,8 @@ HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const
   drawIcon(c, set.shapes ? a.shape : Shape::Unknown, x, y, a.track_deg, col);
   if (sel) c.ring(x, y, 17, COL_SEL);
   if (emerg) c.ring(x, y, 20.0f + (float)(r.now_ms % 1000) * 0.008f, COL_EMERG);
+  lap(draw_icon_cy);
+  struct Lap { decltype(lap) &f; ~Lap() { f(draw_label_cy); } } label_lap{lap};   // the rest, whichever way it returns
   if (sel && set.tag && tag[2] > 0) { drawTag(c, set, a, tag[0], tag[1], tag[2], tag[3], logo); return; }
   if (!set.labels && !sel) return;
   const int h2 = lineHeight(2);
@@ -725,7 +762,7 @@ HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const
   c.text(a.label_x, a.label_y, a.callsign, 2, sel ? COL_SEL : label);
   if (set.altitude) {
     char fl[12];                                                     // room for any int, however odd the data
-    snprintf(fl, sizeof fl, "%03d", a.alt_ft / 100);
+    fmt03(fl, a.alt_ft / 100);
     c.text(a.label_x, a.label_y + h2 + 2, emerg ? a.squawk : fl, 1, emerg ? COL_EMERG : level);
   }
 }
@@ -796,11 +833,11 @@ HOT void Radar::draw(Canvas &c) const {
 
   // A strip drawn to a plan comes after a first pass over the very same frame, which has worked all this out already.
   const bool worked_out = c.plan && cache;
-  if (!worked_out) layoutLabels();
+  if (!worked_out) { const uint32_t t = CYCLES(); layoutLabels(); plan_layout_cy += CYCLES() - t; }
   Blip own;                                                          // without the cache there is nowhere to keep them
   auto blip = [&](int i) -> const Blip & {
     Blip &b = cache ? cache->blips[i] : own;
-    if (!worked_out) workOut(ac[i], i == selected, b);
+    if (!worked_out) { const uint32_t t = CYCLES(); workOut(ac[i], i == selected, b); plan_work_cy += CYCLES() - t; }
     return b;
   };
   const int16_t tag[4] = {tag_x_, tag_y_, tag_w_, tag_h_};

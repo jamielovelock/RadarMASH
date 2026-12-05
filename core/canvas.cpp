@@ -9,13 +9,7 @@
 
 namespace rm {
 
-static inline Color mix(Color d, Color c, int a) {
-  int ia = 255 - a;
-  int r = ((d >> 11) * ia + (c >> 11) * a + 127) / 255;
-  int g = (((d >> 5) & 63) * ia + ((c >> 5) & 63) * a + 127) / 255;
-  int b = ((d & 31) * ia + (c & 31) * a + 127) / 255;
-  return (Color)((r << 11) | (g << 5) | b);
-}
+
 
 // Float to int, limited to [lo, hi]. Anything not a number becomes lo. Keeps wild coordinates (bad data) from
 // overflowing an int or turning a short loop into billions of iterations.
@@ -94,12 +88,6 @@ void Canvas::pixel(int x, int y, Color c) {
   row(y)[x] = c;
 }
 
-HOT void Canvas::blend(int x, int y, Color c, int alpha) {
-  if (record) { if (alpha > 0) skip(x, y, x, y, mixIn(mixIn(2, c), (uint32_t)alpha)); return; }
-  if (alpha <= 0 || x < 0 || x >= SCREEN_W || !hasRow(y)) return;
-  uint16_t *p = row(y) + x;
-  *p = alpha >= 255 ? c : mix(*p, c, alpha);
-}
 
 void Canvas::fill(Color c) {
   if (skip(0, y0, SCREEN_W - 1, y0 + rows - 1, mixIn(3, c))) return;
@@ -148,13 +136,23 @@ HOT void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha
   // only the part of the major axis that can be on screen (both axes are 360 long)
   int xs = clampInt(floorf(xa + 0.5f), -1, SCREEN_W), xe = clampInt(floorf(xb + 0.5f), -1, SCREEN_W);
   float y = ya + grad * (xs - xa);
+  // the same pixels as blend() would give, written straight into this strip's rows
+  auto put = [c](uint16_t *p, int a) { if (a > 0) *p = a >= 255 ? c : mix(*p, c, a); };
+  const int top = y0, end = y0 + rows;
   for (int x = xs; x <= xe; x++, y += grad) {
     if (!(y > -2.0f && y < SCREEN_W + 1.0f)) continue;
     int yi = (int)floorf(y);
+    if (steep ? x < top || x >= end : yi + 1 < top || yi >= end) continue;
     int a = (int)((y - yi) * 255);
-    int a0 = (255 - a) * alpha / 255, a1 = a * alpha / 255;
-    if (steep) { blend(yi, x, c, a0); blend(yi + 1, x, c, a1); }
-    else { blend(x, yi, c, a0); blend(x, yi + 1, c, a1); }
+    int a0 = div255((255 - a) * alpha), a1 = div255(a * alpha);
+    if (steep) {
+      uint16_t *r = row(x);
+      if (yi >= 0 && yi < SCREEN_W) put(r + yi, a0);
+      if (yi + 1 >= 0 && yi + 1 < SCREEN_W) put(r + yi + 1, a1);
+    } else if (x >= 0 && x < SCREEN_W) {
+      if (yi >= top) put(row(yi) + x, a0);
+      if (yi + 1 < end) put(row(yi + 1) + x, a1);
+    }
   }
 }
 

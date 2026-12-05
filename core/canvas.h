@@ -46,6 +46,17 @@ uint32_t sliceSum(const uint16_t *strip, int sx);
 // room for CELLS_X * 2 spans, and returns how many there are. With `all`, everything drawn counts as changed.
 int changedSpans(const uint16_t *strip, uint32_t drawn, uint32_t *sums, bool all, Span *out);
 
+// v / 255 for v in 0..65534, without a divide (checked for every value)
+static inline int div255(int v) { return (v + 1 + (v >> 8)) >> 8; }
+// c over d at a/255, rounded
+static inline Color mix(Color d, Color c, int a) {
+  int ia = 255 - a;
+  int r = div255((d >> 11) * ia + (c >> 11) * a + 127);
+  int g = div255(((d >> 5) & 63) * ia + ((c >> 5) & 63) * a + 127);
+  int b = div255((d & 31) * ia + (c & 31) * a + 127);
+  return (Color)((r << 11) | (g << 5) | b);
+}
+
 struct CellPlan {
   uint32_t now[CELLS_Y][CELLS_X], last[CELLS_Y][CELLS_X];
   uint32_t dirty[CELLS_Y];                                      // a bit for each cell across, set if it has to be drawn
@@ -79,7 +90,12 @@ struct Canvas {
   uint16_t *row(int y) { return px + (y - y0) * SCREEN_W; }   // caller checks hasRow
 
   void pixel(int x, int y, Color c);
-  void blend(int x, int y, Color c, int alpha);                // alpha 0..255
+  void blend(int x, int y, Color c, int alpha) {               // alpha 0..255; inline, as it is called for every pixel
+    if (record) { if (alpha > 0) skip(x, y, x, y, mixIn(mixIn(2, c), (uint32_t)alpha)); return; }
+    if (alpha <= 0 || x < 0 || x >= SCREEN_W || !hasRow(y)) return;
+    uint16_t *p = row(y) + x;
+    *p = alpha >= 255 ? c : mix(*p, c, alpha);
+  }
   void fill(Color c);
   void rect(int x, int y, int w, int h, Color c);
   void blendRect(int x, int y, int w, int h, Color c, int alpha);

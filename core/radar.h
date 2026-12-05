@@ -78,6 +78,7 @@ struct Settings {
   uint8_t font = 0;                           // index into FONTS
   uint8_t map_detail = 0;                     // extra map zoom levels: 0 normal, 1 sharper (smaller labels, more to download)
   uint8_t sweep_seconds = 4;                  // time for the sweep to go once round
+  uint8_t sweep_glow = 100;                   // length of the green behind the sweep, per cent of the full one (shorter is faster)
 };
 
 // The on/off switches by name, for settings pages. The simulator and the device both serve these.
@@ -91,6 +92,8 @@ bool *toggleByName(Settings &s, const char *name);      // nullptr if there is n
 // redoes the lot, which is correct but several times slower on the device.
 constexpr int MAX_AIRCRAFT = 64;
 extern uint32_t scope_copy_cy, scope_trail_cy, scope_trail_px;   // speed test: cycles spent on the kept background
+extern uint32_t plan_layout_cy, plan_work_cy;                     // and on placing labels and working out each aircraft
+extern uint32_t draw_trail_cy, draw_icon_cy, draw_label_cy;      // and in the strips on aircraft trails, icons, and labels or the tag
 
 // What is worked out about an aircraft for a frame, whichever strip is being drawn.
 struct Blip {

@@ -257,7 +257,7 @@ in one request, and the reply says what is showing:
 | `select` | a callsign | Highlight that aircraft |
 | `alert` | `look` `home` `test` | Go to the emergency on offer, come back, or try a pretend one |
 | any switch | `on` `off` `toggle` | `sweep` `rings` `labels` `altitude` `trails` `fade` `shapes` `auto_cycle` `tag` `card` `map` `declutter` `logos` `clock` `alerts` `visitors` `auto_range` `type_names` and the rest: the names are the ones in `/api/settings` |
-| a few numbers | | `map_style` `map_brightness` `max_aircraft` `sweep_seconds` `refresh_s` `night` `night_brightness` `units` `page_cycle_s` `overhead_km` |
+| a few numbers | | `map_style` `map_brightness` `max_aircraft` `sweep_seconds` `sweep_glow` `refresh_s` `night` `night_brightness` `units` `page_cycle_s` `overhead_km` |
 
 It deliberately cannot change where the radar is, where its data comes from, or the key: those stay on the settings page.
 

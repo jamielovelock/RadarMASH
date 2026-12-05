@@ -1246,13 +1246,14 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
   benchStart(radar, scene, b.data);
   for (int i = 0; i < TOGGLE_COUNT; i++) if (server.hasArg(TOGGLES[i].name)) radar.set.*TOGGLES[i].field = server.arg(TOGGLES[i].name) != "0";
   if (server.hasArg("font")) radar.set.font = (uint8_t)max(0, fontIndex(server.arg("font").c_str()));
+  if (server.hasArg("glow")) radar.set.sweep_glow = (uint8_t)constrain(server.arg("glow").toInt(), 0, 100);
   if (cache) cache->valid = false;                         // the last scene's map had the same address and version
   const int n = BENCH_FRAMES;
   benchFrame(radar, scene, b.data, 0);
   renderFrame(); renderFrame();                            // two frames to settle, then the ones that count
   while (frames_sent != frames_out) delay(1);
   picture = 2166136261u;
-  scope_copy_cy = scope_trail_cy = scope_trail_px = 0;
+  scope_copy_cy = scope_trail_cy = scope_trail_px = plan_layout_cy = plan_work_cy = draw_trail_cy = draw_icon_cy = draw_label_cy = 0;
   perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
   const uint32_t start = micros();
   uint32_t last = start;
@@ -1274,6 +1275,8 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
          ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) +
          ",\"drawn_cells\":" + String(perf_drawn_cells / n) + ",\"sent_px\":" + String(perf_sent_px / n) + ",\"blocks\":" + String(perf_blocks / n) +
          ",\"copy_us\":" + String(scope_copy_cy / 240 / n) + ",\"trail_us\":" + String(scope_trail_cy / 240 / n) + ",\"trail_px\":" + String(scope_trail_px / n) +
+         ",\"layout_us\":" + String(plan_layout_cy / 240 / n) + ",\"work_us\":" + String(plan_work_cy / 240 / n) +
+         ",\"trails_us\":" + String(draw_trail_cy / 240 / n) + ",\"icons_us\":" + String(draw_icon_cy / 240 / n) + ",\"labels_us\":" + String(draw_label_cy / 240 / n) +
          ",\"picture\":\"" + String(picture, HEX) + "\"}";
 }
 

@@ -100,6 +100,9 @@ TEST(config_sweep_speed_and_map_detail) {
   CHECK(configFromJson(text.data(), text.size(), d) && d.set.sweep_seconds == 12 && d.set.map_detail == 1);
   CHECK(load(c, "{\"sweep_seconds\":0,\"map_detail\":9}"));
   CHECK(c.set.sweep_seconds == 2 && c.set.map_detail == 1);     // clamped to what the radar can do
+  CHECK(c.set.sweep_glow == 100);
+  CHECK(load(c, "{\"sweep_glow\":25}") && c.set.sweep_glow == 25);
+  CHECK(load(c, "{\"sweep_glow\":400}") && c.set.sweep_glow == 100);
 }
 
 TEST(config_certificate_checking_is_on_unless_turned_off) {
