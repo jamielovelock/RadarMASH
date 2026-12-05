@@ -6,6 +6,12 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include <esp_cpu.h>
+#define CYCLES() esp_cpu_get_cycle_count()
+#else
+#define CYCLES() 0u
+#endif
 
 namespace rm {
 
@@ -271,7 +277,7 @@ static const uint32_t SPREAD = 0x07E0F81F;
 static const int TRAIL_STEPS = 233;
 static const float TRAIL_SHOWS_DEG = 83.0f;                // a little over TRAIL_STEPS, as the kept bearings are not exact
 static const uint32_t *trailTable() {
-  static uint32_t table[TRAIL_STEPS];
+  static uint32_t table[TRAIL_STEPS + 1];             // the last adds nothing
   static bool done = false;
   if (!done) {
     for (int i = 0; i < TRAIL_STEPS; i++) {
@@ -324,6 +330,21 @@ static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float 
   }
 }
 
+// The trail's sum for one pixel: the three colours spread apart, added at once, and any that went over held at full.
+// Black stays black, as it is outside the glass.
+HOT static inline uint32_t trailed(uint32_t p, uint32_t add) {
+  if (!p) return 0;
+  p = ((p | p << 16) & SPREAD) + add;
+  if (__builtin_expect(p & 0x08010020u, 0)) {                     // a colour went over the top: hold it at full
+    uint32_t over = p & 0x08010020u, g = over & 0x08000000u, rb = over & 0x00010020u;
+    p |= (g - (g >> 6)) | (rb - (rb >> 5));
+  }
+  p &= SPREAD;
+  return (p | p >> 16) & 0xFFFF;
+}
+
+uint32_t scope_copy_cy = 0, scope_trail_cy = 0, scope_trail_px = 0;
+
 // The fast way to draw the background: copy the kept picture and add the sweep trail with whole-number sums only.
 HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, float sweep_deg) {
   if (c.record) { recordScope(*c.record, cache, sweep, sweep_deg); return; }
@@ -334,6 +355,7 @@ HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, 
     uint16_t *row = c.row(y);
     const uint16_t *bg = cache.bg + y * SCREEN_W;
     const uint32_t need = c.plan ? c.plan->dirty[y / CELL_H] : (1u << CELLS_X) - 1;
+    const uint32_t t0 = CYCLES();
     for (int cx = 0; cx < CELLS_X;) {                              // copy each run of cells that need drawing
       if (!(need >> cx & 1)) { cx++; continue; }
       int end = cx + 1;
@@ -341,21 +363,18 @@ HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, 
       memcpy(row + cx * CELL_W, bg + cx * CELL_W, (size_t)(end - cx) * CELL_W * sizeof(uint16_t));
       cx = end;
     }
+    const uint32_t t1 = CYCLES();
+    scope_copy_cy += t1 - t0;
     int x0, x1;
     if (!sweep || !need || !wedge.span(y, x0, x1)) continue;
     const uint16_t *bearing = cache.bearing + y * SCREEN_W;
-    for (int x = x0; x <= x1; x++) {
+    scope_trail_px += x1 - x0 + 1;
+    for (int x = x0; x <= x1; x++) {                                // no tests: past the trail the table adds nothing
       unsigned behind = (uint16_t)(sweep16 - bearing[x]) >> 6;
-      uint32_t p = row[x];
-      if (behind >= (unsigned)TRAIL_STEPS || !p) continue;         // pure black is outside the glass
-      p = ((p | p << 16) & SPREAD) + trail[behind];
-      if (uint32_t over = p & 0x08010020u) {                       // a colour went over the top: hold it at full
-        uint32_t g = over & 0x08000000u, rb = over & 0x00010020u;
-        p |= (g - (g >> 6)) | (rb - (rb >> 5));
-      }
-      p &= SPREAD;
-      row[x] = (uint16_t)(p | p >> 16);
+      if (behind > (unsigned)TRAIL_STEPS) behind = TRAIL_STEPS;
+      row[x] = (uint16_t)trailed(row[x], trail[behind]);
     }
+    scope_trail_cy += CYCLES() - t1;
   }
 }
 

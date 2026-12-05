@@ -90,6 +90,7 @@ bool *toggleByName(Settings &s, const char *name);      // nullptr if there is n
 // bearing of every pixel are worked out once and kept, so each frame only has to add the sweep. Without it every frame
 // redoes the lot, which is correct but several times slower on the device.
 constexpr int MAX_AIRCRAFT = 64;
+extern uint32_t scope_copy_cy, scope_trail_cy, scope_trail_px;   // speed test: cycles spent on the kept background
 
 // What is worked out about an aircraft for a frame, whichever strip is being drawn.
 struct Blip {

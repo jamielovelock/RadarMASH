@@ -1252,6 +1252,7 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
   renderFrame(); renderFrame();                            // two frames to settle, then the ones that count
   while (frames_sent != frames_out) delay(1);
   picture = 2166136261u;
+  scope_copy_cy = scope_trail_cy = scope_trail_px = 0;
   perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
   const uint32_t start = micros();
   uint32_t last = start;
@@ -1272,6 +1273,7 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
          ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) +
          ",\"diff_us\":" + String(perf_diff_us / n) + ",\"send_us\":" + String(perf_send_us / n) + ",\"plan_us\":" + String(perf_plan_us / n) +
          ",\"drawn_cells\":" + String(perf_drawn_cells / n) + ",\"sent_px\":" + String(perf_sent_px / n) + ",\"blocks\":" + String(perf_blocks / n) +
+         ",\"copy_us\":" + String(scope_copy_cy / 240 / n) + ",\"trail_us\":" + String(scope_trail_cy / 240 / n) + ",\"trail_px\":" + String(scope_trail_px / n) +
          ",\"picture\":\"" + String(picture, HEX) + "\"}";
 }
 
