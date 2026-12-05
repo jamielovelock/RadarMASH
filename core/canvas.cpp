@@ -256,16 +256,24 @@ int Canvas::textWidth(const char *s, int size) {
   return w;
 }
 
-// A typeface glyph: each pixel carries how much of it the letter covers, blended over what is already there.
-HOT static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, int y, Color col) {
-  const int stride = (g.w + 1) / 2;
-  for (int row = 0; row < f->height; row++) {
-    int py = y + row;
-    if (!c.hasRow(py)) continue;
+// A typeface glyph: each pixel carries how much of it the letter covers, blended over what is already there. The
+// colour's share at each of the 15 levels is worked out once a string (pre), and the glyph is clipped once, not per pixel.
+struct GlyphInk { Color c; int r[16], g[16], b[16]; };
+HOT static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, int y, const GlyphInk &ink) {
+  const int stride = (g.w + 1) / 2, gx = x + g.left;
+  const int r0 = c.y0 > y ? c.y0 - y : 0, r1 = c.y0 + c.rows - y < f->height ? c.y0 + c.rows - y : f->height;
+  const int i0 = gx < 0 ? -gx : 0, i1 = SCREEN_W - gx < g.w ? SCREEN_W - gx : g.w;
+  for (int row = r0; row < r1; row++) {
     const uint8_t *bits = f->data + g.offset + row * stride;
-    for (int i = 0; i < g.w; i++) {
-      int a = (i & 1) ? bits[i >> 1] & 15 : bits[i >> 1] >> 4;
-      if (a) c.blend(x + g.left + i, py, col, a * 17);
+    uint16_t *out = c.row(y + row) + gx;
+    for (int i = i0; i < i1; i++) {
+      const int a = (i & 1) ? bits[i >> 1] & 15 : bits[i >> 1] >> 4;
+      if (!a) continue;
+      if (a == 15) { out[i] = ink.c; continue; }
+      const Color d = out[i];
+      const int ia = 255 - a * 17;
+      out[i] = (Color)((div255((d >> 11) * ia + ink.r[a]) << 11) | (div255(((d >> 5) & 63) * ia + ink.g[a]) << 5) |
+                       div255((d & 31) * ia + ink.b[a]));
     }
   }
 }
@@ -289,9 +297,13 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
       }
       if (skip(left, y, right, y + f->height - 1, record ? textSum(x, y, s, scale, c) : 0)) return;
     }
+    GlyphInk ink; ink.c = c;                                       // as mix() at a * 17, its own part summed once
+    for (int a = 1; a < 15; a++) ink.r[a] = (c >> 11) * a * 17 + 127, ink.g[a] = ((c >> 5) & 63) * a * 17 + 127, ink.b[a] = (c & 31) * a * 17 + 127;
+    const int top = y < y0 ? y0 : y, bottom = y + f->height > y0 + rows ? y0 + rows - 1 : y + f->height - 1;
     for (; *s; s++) {
       const Glyph &g = glyphFor(f, (unsigned char)*s);
-      if (x + g.left + g.w > 0 && x + g.left < SCREEN_W) drawGlyph(*this, f, g, x, y, c);
+      const int gx = x + g.left;
+      if (g.w && gx + g.w > 0 && gx < SCREEN_W && !(plan && !plan->hits(gx, top, gx + g.w - 1, bottom))) drawGlyph(*this, f, g, x, y, ink);
       x += g.advance;
     }
     return;
