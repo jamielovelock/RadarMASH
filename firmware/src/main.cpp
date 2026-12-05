@@ -25,6 +25,8 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <driver/spi_master.h>
+#include <hal/spi_ll.h>
+#include <soc/gpio_struct.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_psram.h>
@@ -39,6 +41,7 @@
 #include "config.h"
 #include "control.h"
 #include "feed.h"
+#include "flash_mode.h"
 #include "panel_init.h"
 #include "pages.h"
 #include "radar.h"
@@ -94,7 +97,9 @@ static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total
 static const int STRIPS = 3;                              // one being sent, one waiting, one being drawn
 static uint16_t strips[STRIPS][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
 static const int PIECE = 60;                              // columns turned and sent at a time
+static const int HALF = PIECE / 2;                        // with overlap: one half on the wire while the other is turned
 static uint16_t turned[PIECE * BAND_ROWS] __attribute__((aligned(4)));         // a piece of a block as the panel wants it (sender task only)
+static bool raw_window = true, overlap = true;            // /bench?win=0&overlap=0 turn them off, to compare
 struct StripJob { uint8_t buf; int16_t y0; bool last; uint32_t drawn; };   // drawn: a bit for each cell that was
 static QueueHandle_t free_q, work_q;
 static volatile uint32_t frames_out = 0, frames_sent = 0;  // handed to the sender, and finished by it: equal when it is idle
@@ -143,18 +148,59 @@ static void panelInit() {
   }
 }
 
+// The window commands straight on the registers: through the driver each of the six took ~22 us. Only when nothing is
+// on the wire; the driver sets these registers again on its next transfer, and they are put back here too.
+HOT static void rawOut(spi_dev_t *hw, uint32_t word, int bits) {
+  hw->data_buf[0] = word;
+  hw->ms_dlen.ms_data_bitlen = bits - 1;
+  spi_ll_apply_config(hw);
+  hw->cmd.usr = 1;
+  while (hw->cmd.usr) {}
+}
+HOT static void rawCmd(spi_dev_t *hw, uint8_t c, uint32_t data, int bits) {
+  GPIO.out_w1tc = 1u << PIN_DC; rawOut(hw, c, 8);
+  GPIO.out_w1ts = 1u << PIN_DC;
+  if (bits) rawOut(hw, data, bits);
+}
+HOT static void window(const uint8_t *cols, const uint8_t *rows) {
+  if (!raw_window) { panelCmd(0x2A, cols, 4); panelCmd(0x2B, rows, 4); panelCmd(0x2C, nullptr, 0); return; }
+  spi_dev_t *const hw = &GPSPI2;
+  const uint32_t dma = hw->dma_conf.val, dlen = hw->ms_dlen.val;
+  hw->dma_conf.dma_tx_ena = 0;                             // from data_buf, not DMA
+  uint32_t c, r; memcpy(&c, cols, 4); memcpy(&r, rows, 4);   // the first byte goes out first
+  rawCmd(hw, 0x2A, c, 32); rawCmd(hw, 0x2B, r, 32); rawCmd(hw, 0x2C, 0, 0);
+  hw->dma_conf.val = dma; hw->ms_dlen.val = dlen;
+  spi_ll_apply_config(hw);
+}
+
+// With overlap, half a piece is turned while the other half is on the wire, across blocks too.
+static spi_transaction_t wire;
+static bool flying = false;
+static int side = 0;
+HOT static void land() { if (flying) { spi_device_polling_end(panel, portMAX_DELAY); flying = false; } }
+
 // The panel is mounted a quarter turn round: upright (x, y) is panel column 359 - y, panel row x. So an upright block of
 // rows and columns becomes a block of panel columns and rows, sent row by row, most-significant byte first.
 HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // columns x0..x1 of the strip starting at row y0
   int c0 = SCREEN_H - BAND_ROWS - y0, c1 = SCREEN_H - 1 - y0;
   uint8_t cols[4] = {(uint8_t)(c0 >> 8), (uint8_t)c0, (uint8_t)(c1 >> 8), (uint8_t)c1};
   uint8_t rows[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
-  panelCmd(0x2A, cols, 4); panelCmd(0x2B, rows, 4); panelCmd(0x2C, nullptr, 0);
-  for (int x = x0; x <= x1;) {                             // the panel carries on where the last piece ended
+  const int per = overlap ? HALF : PIECE;
+  for (int x = x0; x <= x1; side ^= overlap) {               // the panel carries on where the last piece ended
+    const bool first = x == x0;
+    uint16_t *out = turned + (overlap ? side * HALF * BAND_ROWS : 0);
     int n = 0;
-    for (const int end = min(x + PIECE, x1 + 1); x < end; x++)
-      for (int y = BAND_ROWS - 1; y >= 0; y--) turned[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
-    spiOut((const uint8_t *)turned, (size_t)n * 2);
+    for (const int end = min(x + per, x1 + 1); x < end; x++)
+      for (int y = BAND_ROWS - 1; y >= 0; y--) out[n++] = __builtin_bswap16(band[y * SCREEN_W + x]);
+    land();
+    if (first) window(cols, rows);
+    if (!overlap) { spiOut((const uint8_t *)out, (size_t)n * 2); continue; }
+    wire = {};
+    wire.length = (size_t)n * 16;
+    wire.tx_buffer = out;
+    const esp_err_t e = spi_device_polling_start(panel, &wire, portMAX_DELAY);
+    flying = e == ESP_OK;
+    if (!flying) panel_err = e;
   }
 }
 
@@ -191,6 +237,7 @@ HOT static void senderTask(void *) {
   for (;;) {
     xQueueReceive(work_q, &job, portMAX_DELAY);
     pushBand(strips[job.buf], job.y0, job.drawn);
+    if (job.last || !uxQueueMessagesWaiting(work_q)) land();   // nothing left in flight when the sender may wait
     xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
       for (auto &row : slice_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
@@ -1234,6 +1281,9 @@ static void hBench() {
   bool known = !want.length();
   for (int i = 0; i < BENCH_SCENE_COUNT; i++) if (want == BENCH_SCENES[i].name) known = true;
   if (!known) { server.send(400, "text/plain", "no such scene"); return; }
+  if (server.hasArg("win")) raw_window = server.arg("win") != "0";       // these stay as set until the next restart
+  if (server.hasArg("overlap")) overlap = server.arg("overlap") != "0";
+  if (server.hasArg("flash")) flash_mode::set(server.arg("flash") != "0");
   void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
   if (!mem) { server.send(503, "text/plain", "no memory"); return; }
   link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
@@ -1284,6 +1334,7 @@ static void hStatus() {
   j += ",\"page\":\"" + String(pageName((Page)radar.page)) + "\",\"night\":" + String(night_now ? "true" : "false") + ",\"weather\":" + String(pages.wx.have ? "true" : "false") +
        ",\"weather_fetches\":" + String(weather_fetches) + ",\"sightings\":" + String(pages.seen.n) + ",\"key_set\":" + String(api_key_now[0] ? "true" : "false");
   j += ",\"zone_min\":" + String(zone_known ? zone_min : -9999);
+  j += ",\"flash_quad\":" + String(flash_mode::fourWire() ? "true" : "false");
   j += ",\"panel_err\":" + String((int)panel_err) + ",\"cache\":" + String(radar.cache ? "true" : "false");
   j += ",\"psram\":" + String(psramOk() ? "true" : "false") + ",\"psram_free\":" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   j += ",\"reset_reason\":" + String((int)esp_reset_reason()) + ",\"uptime_ms\":" + String(millis());
@@ -1439,6 +1490,7 @@ void setup() {
   if (other_p && other_p->address == running_p->address) other_p = nullptr;
   if (!confirmed() && otherHasApp()) arm_err = esp_ota_set_boot_partition(other_p);   // any reset from here goes back to the other slot
 
+  flash_mode::set(true);                                       // four-wire flash reads: the drawing code runs from flash
   radar_mu = xSemaphoreCreateMutex();
   radar.logos = &device_logos;
   cacheSetup();
