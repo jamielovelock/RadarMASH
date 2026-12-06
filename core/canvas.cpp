@@ -281,7 +281,7 @@ HOT static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, i
 
 // The same glyphs decoded once into runs, so drawing skips blank pixels and the 4-bit unpacking. Per row: count, start,
 // then a byte a pixel (zeros only in short gaps); a count of 0 ends the row. Built per face on first use.
-int glyph_mode = 1;                                                // 0 packed bitmaps, 1 runs, 2 runs with the 5-bit blend
+int glyph_mode = 2;                                                // 0 packed bitmaps, 1 runs, 2 runs with the 5-bit blend
 void *(*glyph_alloc)(size_t) = malloc;
 struct FaceRuns { const FontFace *f; uint32_t *row_at; uint8_t *data; };
 static FaceRuns face_runs[9];

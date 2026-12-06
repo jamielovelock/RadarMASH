@@ -355,6 +355,7 @@ HOT static inline uint32_t trailed(uint32_t p, uint32_t add) {
 }
 
 uint32_t scope_copy_cy = 0, scope_trail_cy = 0, scope_trail_px = 0, plan_layout_cy = 0, plan_work_cy = 0;
+bool scope_fuse = true;                                             // /bench?fuse=0: copy first, then add the trail
 uint32_t draw_trail_cy = 0, draw_icon_cy = 0, draw_label_cy = 0;
 
 // The fast way to draw the background: copy the kept picture and add the sweep trail with whole-number sums only.
@@ -367,24 +368,30 @@ HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, 
     uint16_t *row = c.row(y);
     const uint16_t *bg = cache.bg + y * SCREEN_W;
     const uint32_t need = c.plan ? c.plan->dirty[y / CELL_H] : (1u << CELLS_X) - 1;
+    int x0 = 0, x1 = -1;                                           // the trail's columns: drawn from the kept picture in one go
+    const bool trail_row = sweep && TRAIL_STEPS && need && wedge.span(y, x0, x1);
+    const bool fuse = trail_row && scope_fuse;
     const uint32_t t0 = CYCLES();
-    for (int cx = 0; cx < CELLS_X;) {                              // copy each run of cells that need drawing
+    for (int cx = 0; cx < CELLS_X;) {                              // copy each run of cells that need drawing, less the trail
       if (!(need >> cx & 1)) { cx++; continue; }
       int end = cx + 1;
       while (end < CELLS_X && (need >> end & 1)) end++;
-      memcpy(row + cx * CELL_W, bg + cx * CELL_W, (size_t)(end - cx) * CELL_W * sizeof(uint16_t));
+      int a = cx * CELL_W, b = end * CELL_W;                       // columns a..b-1
+      if (fuse && x0 < b && x1 >= a) {
+        if (x0 > a) memcpy(row + a, bg + a, (size_t)(x0 - a) * sizeof(uint16_t));
+        if (x1 + 1 < b) memcpy(row + x1 + 1, bg + x1 + 1, (size_t)(b - x1 - 1) * sizeof(uint16_t));
+      } else memcpy(row + a, bg + a, (size_t)(b - a) * sizeof(uint16_t));
       cx = end;
     }
     const uint32_t t1 = CYCLES();
     scope_copy_cy += t1 - t0;
-    int x0, x1;
-    if (!sweep || !TRAIL_STEPS || !need || !wedge.span(y, x0, x1)) continue;
+    if (!trail_row) continue;
     const uint16_t *bearing = cache.bearing + y * SCREEN_W;
     scope_trail_px += x1 - x0 + 1;
     for (int x = x0; x <= x1; x++) {                                // no tests: past the trail the table adds nothing
       unsigned behind = (uint16_t)(sweep16 - bearing[x]) >> 6;
       if (behind > (unsigned)TRAIL_STEPS) behind = TRAIL_STEPS;
-      row[x] = (uint16_t)trailed(row[x], trail[behind]);
+      row[x] = (uint16_t)trailed(fuse ? bg[x] : row[x], trail[behind]);
     }
     scope_trail_cy += CYCLES() - t1;
   }

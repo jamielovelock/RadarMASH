@@ -94,6 +94,7 @@ constexpr int MAX_AIRCRAFT = 64;
 extern uint32_t scope_copy_cy, scope_trail_cy, scope_trail_px;   // speed test: cycles spent on the kept background
 extern uint32_t plan_layout_cy, plan_work_cy;                     // and on placing labels and working out each aircraft
 extern uint32_t draw_trail_cy, draw_icon_cy, draw_label_cy;      // and in the strips on aircraft trails, icons, and labels or the tag
+extern bool scope_fuse;                                              // /bench?fuse=0 draws the background in two passes, as before
 
 // What is worked out about an aircraft for a frame, whichever strip is being drawn.
 struct Blip {

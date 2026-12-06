@@ -1289,6 +1289,7 @@ static void hBench() {
   if (server.hasArg("win")) raw_window = server.arg("win") != "0";       // these stay as set until the next restart
   if (server.hasArg("overlap")) overlap = server.arg("overlap") != "0";
   if (server.hasArg("flash")) flash_mode::set(server.arg("flash") != "0");
+  if (server.hasArg("fuse")) scope_fuse = server.arg("fuse") != "0";
   if (server.hasArg("glyphs")) glyph_mode = constrain(server.arg("glyphs").toInt(), 0, 2);
   void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
   if (!mem) { server.send(503, "text/plain", "no memory"); return; }
