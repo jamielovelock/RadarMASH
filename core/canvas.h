@@ -111,4 +111,7 @@ struct Canvas {
   static int textWidth(const char *s, int size);
 };
 
+extern int glyph_mode;                // 0 packed font bitmaps, 1 decoded runs (same picture), 2 runs with a 5-bit blend
+extern void *(*glyph_alloc)(size_t);  // where the runs go (PSRAM on the device)
+
 }  // namespace rm

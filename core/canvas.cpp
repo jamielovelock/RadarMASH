@@ -4,6 +4,7 @@
 #include "font.h"
 #include "font5x7.h"
 #include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -278,6 +279,98 @@ HOT static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, i
   }
 }
 
+// The same glyphs decoded once into runs, so drawing skips blank pixels and the 4-bit unpacking. Per row: count, start,
+// then a byte a pixel (zeros only in short gaps); a count of 0 ends the row. Built per face on first use.
+int glyph_mode = 1;                                                // 0 packed bitmaps, 1 runs, 2 runs with the 5-bit blend
+void *(*glyph_alloc)(size_t) = malloc;
+struct FaceRuns { const FontFace *f; uint32_t *row_at; uint8_t *data; };
+static FaceRuns face_runs[9];
+
+static const FaceRuns *runsFor(const FontFace *f) {
+  for (FaceRuns &r : face_runs) if (r.f == f) return r.data ? &r : nullptr;
+  FaceRuns *r = nullptr;
+  for (FaceRuns &e : face_runs) if (!e.f) { r = &e; break; }
+  if (!r) return nullptr;
+  r->f = f;                                                        // set even on failure: never tried twice
+  const int h = f->height;
+  for (int pass = 0; pass < 2; pass++) {
+    size_t at = 0;
+    for (int gi = 0; gi < 96; gi++) {
+      const Glyph &g = f->glyphs[gi];
+      const int stride = (g.w + 1) / 2;
+      for (int row = 0; row < h; row++) {
+        const uint8_t *bits = f->data + g.offset + row * stride;
+        auto px = [&](int i) { return (i & 1) ? bits[i >> 1] & 15 : bits[i >> 1] >> 4; };
+        if (pass) r->row_at[gi * h + row] = (uint32_t)at;
+        for (int i = 0; i < g.w;) {
+          if (!px(i)) { i++; continue; }
+          int end = i + 1;                                         // through gaps of up to three blank pixels
+          for (int k = end; k < g.w && k - end < 4; k++) if (px(k)) end = k + 1;
+          for (int n = end - i; n > 0;) {
+            const int part = n > 255 ? 255 : n;
+            if (pass) { r->data[at] = (uint8_t)part; r->data[at + 1] = (uint8_t)i; for (int k = 0; k < part; k++) r->data[at + 2 + k] = (uint8_t)px(i + k); }
+            at += 2 + part; i += part; n -= part;
+          }
+        }
+        if (pass) r->data[at] = 0;
+        at++;
+      }
+    }
+    if (!pass) {
+      r->row_at = (uint32_t *)glyph_alloc(sizeof(uint32_t) * 96 * h);
+      r->data = (uint8_t *)glyph_alloc(at);
+      if (!r->row_at || !r->data) { r->data = nullptr; return nullptr; }   // may keep half, once a face at most
+    }
+  }
+  return r;
+}
+
+HOT static void drawGlyphRuns(Canvas &c, const FaceRuns &fr, int gi, int x, int y, const GlyphInk &ink) {
+  const int h = fr.f->height;
+  const int r0 = c.y0 > y ? c.y0 - y : 0, r1 = c.y0 + c.rows - y < h ? c.y0 + c.rows - y : h;
+  for (int row = r0; row < r1; row++) {
+    const uint8_t *p = fr.data + fr.row_at[gi * h + row];
+    uint16_t *line = c.row(y + row) + x;
+    for (int n; (n = *p) != 0; p += 2 + n) {
+      uint16_t *out = line + p[1];
+      const uint8_t *al = p + 2;
+      for (int i = 0; i < n; i++) {
+        const int a = al[i];
+        if (!a) continue;
+        if (a == 15) { out[i] = ink.c; continue; }
+        const Color d = out[i];
+        const int ia = 255 - a * 17;
+        out[i] = (Color)((div255((d >> 11) * ia + ink.r[a]) << 11) | (div255(((d >> 5) & 63) * ia + ink.g[a]) << 5) |
+                         div255((d & 31) * ia + ink.b[a]));
+      }
+    }
+  }
+}
+
+// As above with the colour spread into one word (green high, red and blue low) and a 5-bit share: one multiply a pixel.
+// Shades may differ by a step from the exact blend.
+static const uint8_t A32[16] = {0, 2, 4, 6, 9, 11, 13, 15, 17, 19, 21, 23, 26, 28, 30, 32};
+HOT static void drawGlyphRuns5(Canvas &c, const FaceRuns &fr, int gi, int x, int y, Color col, const uint32_t *ink) {
+  const int h = fr.f->height;
+  const int r0 = c.y0 > y ? c.y0 - y : 0, r1 = c.y0 + c.rows - y < h ? c.y0 + c.rows - y : h;
+  for (int row = r0; row < r1; row++) {
+    const uint8_t *p = fr.data + fr.row_at[gi * h + row];
+    uint16_t *line = c.row(y + row) + x;
+    for (int n; (n = *p) != 0; p += 2 + n) {
+      uint16_t *out = line + p[1];
+      const uint8_t *al = p + 2;
+      for (int i = 0; i < n; i++) {
+        const int a = al[i];
+        if (!a) continue;
+        if (a == 15) { out[i] = col; continue; }
+        const uint32_t d = out[i], bg = (d | d << 16) & 0x07E0F81Fu;
+        const uint32_t v = ((ink[a] + bg * (32 - A32[a])) >> 5) & 0x07E0F81Fu;
+        out[i] = (Color)(v | v >> 16);
+      }
+    }
+  }
+}
+
 static uint32_t textSum(int x, int y, const char *s, int scale, Color c) {
   uint32_t h = mixIn(mixIn(mixIn(mixIn(9, c), (uint32_t)x), (uint32_t)y), (uint32_t)(scale * 256 + active_font));
   return mixBytes(h, s, strlen(s));
@@ -297,13 +390,22 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
       }
       if (skip(left, y, right, y + f->height - 1, record ? textSum(x, y, s, scale, c) : 0)) return;
     }
+    const FaceRuns *fr = glyph_mode ? runsFor(f) : nullptr;
+    const bool five = fr && glyph_mode == 2;
     GlyphInk ink; ink.c = c;                                       // as mix() at a * 17, its own part summed once
     for (int a = 1; a < 15; a++) ink.r[a] = (c >> 11) * a * 17 + 127, ink.g[a] = ((c >> 5) & 63) * a * 17 + 127, ink.b[a] = (c & 31) * a * 17 + 127;
+    uint32_t ink5[16];
+    if (five) { const uint32_t fg = (c | (uint32_t)c << 16) & 0x07E0F81Fu; for (int a = 1; a < 15; a++) ink5[a] = fg * A32[a] + 0x02008010u; }   // rounding half a step in each
     const int top = y < y0 ? y0 : y, bottom = y + f->height > y0 + rows ? y0 + rows - 1 : y + f->height - 1;
     for (; *s; s++) {
       const Glyph &g = glyphFor(f, (unsigned char)*s);
       const int gx = x + g.left;
-      if (g.w && gx + g.w > 0 && gx < SCREEN_W && !(plan && !plan->hits(gx, top, gx + g.w - 1, bottom))) drawGlyph(*this, f, g, x, y, ink);
+      if (g.w && gx + g.w > 0 && gx < SCREEN_W && !(plan && !plan->hits(gx, top, gx + g.w - 1, bottom))) {
+        if (fr && gx >= 0 && gx + g.w <= SCREEN_W) {               // runs for a whole letter; one the screen edge cuts the old way
+          if (five) drawGlyphRuns5(*this, *fr, (int)(&g - f->glyphs), gx, y, c, ink5);
+          else drawGlyphRuns(*this, *fr, (int)(&g - f->glyphs), gx, y, ink);
+        } else drawGlyph(*this, f, g, x, y, ink);
+      }
       x += g.advance;
     }
     return;

@@ -1289,6 +1289,7 @@ static void hBench() {
   if (server.hasArg("win")) raw_window = server.arg("win") != "0";       // these stay as set until the next restart
   if (server.hasArg("overlap")) overlap = server.arg("overlap") != "0";
   if (server.hasArg("flash")) flash_mode::set(server.arg("flash") != "0");
+  if (server.hasArg("glyphs")) glyph_mode = constrain(server.arg("glyphs").toInt(), 0, 2);
   void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
   if (!mem) { server.send(503, "text/plain", "no memory"); return; }
   link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
@@ -1490,6 +1491,7 @@ static void hReboot() {
 static void hUi() { server.send_P(200, "text/html", ADMIN_HTML); }
 
 void setup() {
+  glyph_alloc = [](size_t n) { return psramOk() ? heap_caps_malloc(n, MALLOC_CAP_SPIRAM) : nullptr; };   // else the font as stored
   running_p = esp_ota_get_running_partition();
   other_p = esp_ota_get_next_update_partition(NULL);
   if (other_p && other_p->address == running_p->address) other_p = nullptr;
