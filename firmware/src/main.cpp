@@ -33,6 +33,7 @@
 #include <esp_task_wdt.h>
 #include <esp_mac.h>
 #include <esp_wifi.h>
+#include <mbedtls/platform.h>
 #include <mbedtls/sha256.h>
 
 #include "admin_html.h"
@@ -88,6 +89,16 @@ static uint16_t page_cycle_s = 0;
 
 // True only if the external memory chip really answered and is usable as heap (the Arduino flag alone is not proof).
 static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0; }
+
+// A secure connection needs about 40 KB for as long as it is open, most of it two 16 KB buffers, and this platform gives
+// it internal memory only. There is little of that, and megabytes of external memory. So the large pieces go outside
+// (inside only if that is full), and the small ones, which the sums at the start of a connection use hard, stay inside
+// (outside only if that is full).
+static void *tlsCalloc(size_t n, size_t size) {
+  const uint32_t in = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, out = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+  const bool large = size && n >= 2048 / size;
+  return large ? heap_caps_calloc_prefer(n, size, 2, out, in) : heap_caps_calloc_prefer(n, size, 2, in, out);
+}
 
 // ---- panel ----
 // Drawing and sending run side by side on the two processor cores: the main loop draws a strip into one of two buffers
@@ -367,6 +378,9 @@ struct Link { WiFiClientSecure tls; HTTPClient http; String site; bool verify; }
 static Link *kept_link = nullptr;
 static volatile bool link_open = false, link_wanted = false;
 static int links_opened = 0, links_reused = 0;
+// The last request that failed: its HTTP code (429 is the site saying "too many requests"; below 1, no answer; -200, an
+// empty answer) and when. Shown in /api/status, because "the feed had an error" does not say whose fault it was.
+static int fail_code = 0; static uint32_t fail_ms = 0;
 
 static void closeLink() {
   if (kept_link) { kept_link->tls.stop(); delete kept_link; kept_link = nullptr; }
@@ -408,6 +422,7 @@ static bool httpsGet(const String &url, String &body) {
   int code = getLink(url);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
   if (ok) body = kept_link->http.getString();
+  if (!ok || !body.length()) { fail_code = code == 200 ? -200 : code; fail_ms = millis() | 1; }
   ok = ok && body.length() > 0;
   doneLink(ok);
   return ok;
@@ -1415,6 +1430,7 @@ static void hStatus() {
   j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
   j += ",\"time_set\":" + String(time(nullptr) > 1700000000 ? "true" : "false") + ",\"verify_certs\":" + String(verify_certs ? "true" : "false");
   j += ",\"links_opened\":" + String(links_opened) + ",\"links_reused\":" + String(links_reused);
+  j += ",\"fail_code\":" + String(fail_code) + ",\"fail_age_s\":" + String(fail_ms ? (int)((millis() - fail_ms) / 1000) : -1);
   j += ",\"logos\":" + String(logos_loaded) + ",\"logos_missing\":" + String(logos_missing);
   j += ",\"fs\":" + String(fs_ok ? "true" : "false") + ",\"cache_files\":" + String(cache_files) + ",\"cache_kb\":" + String(cache_bytes / 1024) + ",\"cache_hits\":" + String(cache_hits);
   j += ",\"cache_writes\":" + String(cache_writes) + ",\"cache_evictions\":" + String(cache_evictions) + ",\"fs_free_kb\":" + String(fs_ok ? (unsigned)(fs_free_bytes / 1024) : 0);
@@ -1426,7 +1442,8 @@ static void hStatus() {
   j += ",\"panel_err\":" + String((int)panel_err) + ",\"cache\":" + String(radar.cache ? "true" : "false");
   j += ",\"psram\":" + String(psramOk() ? "true" : "false") + ",\"psram_free\":" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   j += ",\"reset_reason\":" + String((int)esp_reset_reason()) + ",\"uptime_ms\":" + String(millis());
-  j += ",\"heap\":" + String(ESP.getFreeHeap()) + ",\"heap_min\":" + String(ESP.getMinFreeHeap()) + ",\"rssi\":" + String(WiFi.RSSI()) + "}";
+  j += ",\"heap\":" + String(ESP.getFreeHeap()) + ",\"heap_min\":" + String(ESP.getMinFreeHeap());
+  j += ",\"heap_block\":" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) + ",\"rssi\":" + String(WiFi.RSSI()) + "}";
   server.send(200, "application/json", j);
 }
 
@@ -1579,6 +1596,7 @@ void setup() {
   if (other_p && other_p->address == running_p->address) other_p = nullptr;
   if (!confirmed() && otherHasApp()) arm_err = esp_ota_set_boot_partition(other_p);   // any reset from here goes back to the other slot
 
+  if (psramOk()) mbedtls_platform_set_calloc_free(tlsCalloc, free);   // before anything opens a secure connection
   flash_mode::set(true);                                       // four-wire flash reads: the drawing code runs from flash
   radar_mu = xSemaphoreCreateMutex();
   radar.logos = &device_logos;
