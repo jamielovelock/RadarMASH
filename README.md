@@ -133,7 +133,8 @@ Named for Radar O'Reilly, who always heard the choppers first.
 
 > **Read this first.** The Radar 360's case is sealed and it has no USB data connection, so Wi-Fi is the only way to
 > load firmware. RadarMASH is built around never leaving you stuck, but you are replacing the firmware on your own
-> device at your own risk. It has been proven on one unit so far: model `radar21en`, coming from original firmware 0.4.41.
+> device at your own risk. It has been proven on two units so far: model `radar21en`, coming from original firmware
+> 0.4.41 and 0.4.51.
 
 1. **Download** [`radarmash-radar21en.bin`](https://github.com/jamielovelock/RadarMASH/releases/latest/download/radarmash-radar21en.bin)
    from the [latest release](https://github.com/jamielovelock/RadarMASH/releases/latest). Use only this app image:
