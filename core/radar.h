@@ -17,10 +17,14 @@ namespace rm {
 enum class Shape : uint8_t { Unknown, Light, Narrow, Wide, Heli, Military };
 enum class Units : uint8_t { MetricKmh, MetricMph, MetricKnots, Imperial, Count };   // C km/h, C mph, C knots, F mph
 
+
+// Distances are in miles for Units::Imperial and km otherwise. Heights and speeds are a switch of their own
+// (Settings::metric), because flight levels and knots are what aircraft use whatever the country.
 inline bool imperialUnits(Units u) { return u == Units::Imperial; }
 inline int altitudeMeters(int altitude_ft) { return (int)lroundf(altitude_ft * 0.3048f); }
 inline int speedKmh(float speed_kt) { return (int)lroundf(speed_kt * 1.852f); }
 inline int distanceMiles(float distance_km) { return (int)lroundf(distance_km * 0.621371192f); }
+inline float milesOf(float distance_km) { return distance_km * 0.621371192f; }
 
 constexpr int TRAIL_POINTS = 16;
 
@@ -53,7 +57,7 @@ struct Aircraft {
 
 // Everything a user can switch on or off. The web settings page will read and write this.
 struct Settings {
-  Units units = Units::MetricKmh;
+  Units units = Units::MetricKmh;   // the weather page's units; here they decide km or miles (a copy of Config::units)
   bool sweep = true;          // rotating sweep and its trail
   bool rings = true;          // range rings and axes
   bool labels = true;         // callsign next to each aircraft
@@ -67,6 +71,7 @@ struct Settings {
   bool type_names = false;    // the type in words where it is known: A380-800 for A388
   bool tag_level = true;
   bool tag_speed = false;
+  bool metric = false;        // heights in metres and speeds in km/h, instead of flight levels and knots
   bool auto_cycle = true;     // highlight each aircraft in view in turn
   bool card = false;          // large detail card for the highlighted aircraft
   bool declutter = true;      // move labels so they do not sit on each other, on aircraft or on the tag box
@@ -190,5 +195,9 @@ extern const int TYPE_NAME_COUNT;
 const char *typeCodeAt(int i);
 const char *typeName(const char *code);
 const char *typeShown(const Settings &s, const char *code);
+
+// An aircraft's height and speed as the settings ask for them: "FL350" and "450kt", or "10668m" and "833km/h".
+void levelText(const Settings &s, int alt_ft, char *out, size_t n);
+void speedText(const Settings &s, float speed_kt, char *out, size_t n);
 
 }  // namespace rm

@@ -173,6 +173,18 @@ TEST(every_page_draws_the_same_in_strips_full_or_empty) {
   CHECK(sameInStrips(r));                                       // and the radar page is still itself
 }
 
+TEST(visitor_notice_in_the_units_asked_for) {
+  Radar &r = *freshRadar();
+  r.count = 1;
+  r.ac[0] = plane("aaa002", "ASCOT1", 51.0, -0.9); r.ac[0].shape = Shape::Military; snprintf(r.ac[0].type, 5, "A400");
+  { Visitors v; v.check(r, "", false, 1000); CHECK(strstr(v.line2, "km E") && strstr(v.line2, "FL300")); }
+  r.set.metric = true;
+  { Visitors v; v.check(r, "", false, 1000); CHECK(strstr(v.line2, "km E") && strstr(v.line2, "9144m")); }
+  r.set.metric = false; r.set.units = Units::Imperial;
+  { Visitors v; v.check(r, "", false, 1000); CHECK(strstr(v.line2, "mi E") && strstr(v.line2, "FL300") && !strstr(v.line2, "km")); }
+  r.set.units = Units::MetricKmh;
+}
+
 TEST(visitors_are_announced_once) {
   Radar &r = *freshRadar();
   Visitors v;
@@ -360,6 +372,27 @@ TEST(metric_aircraft_conversions) {
   CHECK(distanceMiles(40) == 25);
   CHECK(!imperialUnits(Units::MetricKmh));
   CHECK(imperialUnits(Units::Imperial));
+  CHECK(!imperialUnits(Units::MetricMph) && !imperialUnits(Units::MetricKnots));   // mph for the wind is not miles on the scope
+}
+
+// Flight levels and knots unless metres and km/h are asked for; the weather units do not come into it.
+TEST(aircraft_units_are_a_switch_of_their_own) {
+  Settings s;
+  char t[16];
+  CHECK(!s.metric);
+  levelText(s, 35000, t, sizeof t); CHECK(strcmp(t, "FL350") == 0);
+  levelText(s, 900, t, sizeof t); CHECK(strcmp(t, "FL009") == 0);
+  speedText(s, 450.7f, t, sizeof t); CHECK(strcmp(t, "450kt") == 0);
+  s.units = Units::Imperial;
+  levelText(s, 35000, t, sizeof t); CHECK(strcmp(t, "FL350") == 0);
+  s.units = Units::MetricKmh; s.metric = true;
+  levelText(s, 35000, t, sizeof t); CHECK(strcmp(t, "10668m") == 0);
+  speedText(s, 450, t, sizeof t); CHECK(strcmp(t, "833km/h") == 0);
+  levelText(s, -500, t, sizeof t); CHECK(strcmp(t, "-152m") == 0);
+  char tiny[4];
+  levelText(s, 35000, tiny, sizeof tiny); CHECK(strlen(tiny) == 3);                // cut short, never past the end
+  Config c;
+  CHECK(configFromJson("{\"metric\":true}", 15, c) && c.set.metric);
 }
 
 TEST(control_key) {

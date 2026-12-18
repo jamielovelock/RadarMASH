@@ -59,7 +59,7 @@
     <div class="row"><span>Show now</span><button data-do="page=radar">Radar</button><button data-do="page=weather">Weather</button><button data-do="page=board">Airport board</button><button data-do="page=log">Overhead log</button><small id="pagenow"></small></div>
     <p class="hint">On the radar itself: press the button twice quickly for the next page, once to come back to the scope. Hold it to change range.</p>
     <div class="row"><span>Change page every</span><input type="number" min="0" max="3600" data-k="page_cycle_s"><small>seconds (0: only when asked)</small></div>
-    <div class="row"><span>Display units</span><select data-k="units" data-num><option value="0">Metric (°C, km/h, m)</option><option value="1">Metric (°C, mph, m)</option><option value="2">Metric (°C, knots, m)</option><option value="3">Imperial (°F, mph, ft)</option></select></div>
+    <div class="row"><span>Units</span><select data-k="units" data-num><option value="0">°C, km/h, km</option><option value="1">°C, mph, km</option><option value="2">°C, knots, km</option><option value="3">°F, mph, miles</option></select></div>
     <div class="row"><span>Board airport</span><input type="text" data-k="board_airport" maxlength="4" spellcheck="false" placeholder="busiest seen" style="flex:0 0 9em"><small>the code routes show, such as LHR</small></div>
     <div class="row"><span>Overhead means</span><input type="number" min="0.5" max="50" step="0.5" data-k="overhead_km"><small>km or closer</small></div>
     <div class="row"><span>Notice these types</span><input type="text" data-k="visitor_types" maxlength="95" spellcheck="false"></div>
@@ -120,7 +120,7 @@
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const NAMES = {sweep:'Sweep', rings:'Range rings', labels:'Callsigns', altitude:'Altitude', trails:'Trails', fade:'Fade after sweep',
   shapes:'Aircraft shapes', auto_cycle:'Cycle through aircraft', tag:'Tag box', tag_route:'Tag: route', tag_type:'Tag: type', type_names:'Type in words (A380-800 for A388)',
-  tag_level:'Tag: level', tag_speed:'Tag: speed', card:'Large card', map:'Map', declutter:'Avoid overlapping labels', logos:'Airline logos', clock:'Clock', alerts:'Emergency alerts (7700, anywhere)', visitors:'Unusual visitor notice', visitor_heli:'Notice helicopters too',
+  tag_level:'Tag: level', tag_speed:'Tag: speed', metric:'Heights in metres, speeds in km/h', card:'Large card', map:'Map', declutter:'Avoid overlapping labels', logos:'Airline logos', clock:'Clock', alerts:'Emergency alerts (7700, anywhere)', visitors:'Unusual visitor notice', visitor_heli:'Notice helicopters too',
   auto_range:'Range follows nearest aircraft', page_weather:'Weather page', page_board:'Airport board page', page_log:'Overhead log page'};
 let cfg = {};
 

@@ -48,6 +48,10 @@ TEST(alert_press_goes_to_look_and_press_again_comes_home) {
   w.tick(r, 1000, true);
   CHECK(w.alerting());
   CHECK(strncmp(r.alert, "7700 MAYDAY1", 12) == 0 && strstr(r.alert2, "km away") != nullptr);
+  r.set.units = Units::Imperial;                             // the same notice in miles
+  w.tick(r, 1500, true);
+  CHECK(strstr(r.alert2, "mi away") != nullptr && strstr(r.alert2, "km") == nullptr);
+  r.set.units = Units::MetricKmh;
 
   CHECK(w.press(r, 2000));
   CHECK(w.away && r.home_lat == -33.9 && r.home_lon == 151.2 && r.range_km == 40);

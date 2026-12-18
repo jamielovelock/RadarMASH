@@ -5,6 +5,7 @@
 // designators; the names are the makers' ordinary model names, kept short enough for the tag box. A type that is not
 // here is simply shown by its code.
 #include "radar.h"
+#include <stdio.h>
 #include <string.h>
 
 namespace rm {
@@ -73,6 +74,15 @@ const char *typeName(const char *code) {
 const char *typeShown(const Settings &s, const char *code) {
   const char *name = s.type_names ? typeName(code) : nullptr;
   return name ? name : code;
+}
+
+void levelText(const Settings &s, int alt_ft, char *out, size_t n) {
+  if (s.metric) snprintf(out, n, "%dm", altitudeMeters(alt_ft));
+  else snprintf(out, n, "FL%03d", alt_ft / 100);
+}
+void speedText(const Settings &s, float speed_kt, char *out, size_t n) {
+  if (s.metric) snprintf(out, n, "%dkm/h", speedKmh(speed_kt));
+  else snprintf(out, n, "%dkt", (int)speed_kt);
 }
 
 }  // namespace rm

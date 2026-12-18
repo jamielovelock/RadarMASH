@@ -42,6 +42,7 @@ const Toggle TOGGLES[] = {
   {"shapes", "Aircraft shapes", &Settings::shapes}, {"auto_cycle", "Auto-cycle", &Settings::auto_cycle},
   {"tag", "Tag box", &Settings::tag}, {"tag_route", "Tag: route", &Settings::tag_route}, {"tag_type", "Tag: type", &Settings::tag_type}, {"type_names", "Type in words", &Settings::type_names},
   {"tag_level", "Tag: level", &Settings::tag_level}, {"tag_speed", "Tag: speed", &Settings::tag_speed},
+  {"metric", "Metres and km/h", &Settings::metric},
   {"card", "Large card", &Settings::card}, {"map", "Map", &Settings::map}, {"declutter", "Avoid overlapping labels", &Settings::declutter},
   {"logos", "Airline logos", &Settings::logos}, {"clock", "Clock", &Settings::clock}, {"alerts", "Emergency alerts", &Settings::alerts},
   {"visitors", "Unusual visitor notice", &Settings::visitors}, {"visitor_heli", "Notice helicopters too", &Settings::visitor_heli},
@@ -554,8 +555,9 @@ static void tagText(const Settings &set, const Aircraft &a, char *route, size_t 
   int n = 0;
   if (isEmergencySquawk(a.squawk)) n += snprintf(data + n, dn - n, "%s ", a.squawk);
   if (set.tag_type && a.type[0]) n += snprintf(data + n, dn - n, "%s ", typeShown(set, a.type));
-  if (set.tag_level) n += snprintf(data + n, dn - n, imperialUnits(set.units) ? "FL%03d " : "%dm ", imperialUnits(set.units) ? a.alt_ft / 100 : altitudeMeters(a.alt_ft));
-  if (set.tag_speed) n += snprintf(data + n, dn - n, imperialUnits(set.units) ? "%dkt " : "%dkm/h ", imperialUnits(set.units) ? (int)a.speed_kt : speedKmh(a.speed_kt));
+  char part[16];
+  if (set.tag_level) { levelText(set, a.alt_ft, part, sizeof part); n += snprintf(data + n, dn - n, "%s ", part); }
+  if (set.tag_speed) { speedText(set, a.speed_kt, part, sizeof part); n += snprintf(data + n, dn - n, "%s ", part); }
   if (n) data[n - 1] = 0;                                            // drop the trailing space
 }
 
@@ -581,7 +583,7 @@ void Radar::layoutLabels() const {
   mixin((uint32_t)set.units);
   mixin((set.labels ? 1u : 0) | (set.altitude ? 2u : 0) | (set.tag ? 4u : 0) | (set.tag_route ? 8u : 0) | (set.tag_type ? 16u : 0) |
         (set.tag_level ? 32u : 0) | (set.tag_speed ? 64u : 0) | (set.declutter ? 128u : 0) | (set.logos ? 256u : 0) | (set.card ? 512u : 0) |
-        (set.clock && clock_min >= 0 ? 1024u : 0) | (alert[0] ? 2048u : 0) | (set.type_names ? 4096u : 0));
+        (set.clock && clock_min >= 0 ? 1024u : 0) | (alert[0] ? 2048u : 0) | (set.type_names ? 4096u : 0) | (set.metric ? 8192u : 0));
   // the highlighted aircraft's logo may arrive at any moment; when it does the box grows to hold it
   const Logo *logo = set.logos && logos && (set.tag || set.card) && selected >= 0 && selected < count && ac[selected].airline_icao[0] ? logos->logo(ac[selected].airline_icao) : nullptr;
   mixin((uint32_t)(uintptr_t)logo);
@@ -770,8 +772,8 @@ HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const
   c.text(a.label_x, a.label_y, a.callsign, 2, sel ? COL_SEL : label);
   if (set.altitude) {
     char fl[12];                                                     // room for any int, however odd the data
-    if (imperialUnits(set.units)) fmt03(fl, a.alt_ft / 100);
-    else snprintf(fl, sizeof fl, "%dm", altitudeMeters(a.alt_ft));
+    if (set.metric) snprintf(fl, sizeof fl, "%dm", altitudeMeters(a.alt_ft));
+    else fmt03(fl, a.alt_ft / 100);
     c.text(a.label_x, a.label_y + h2 + 2, emerg ? a.squawk : fl, 1, emerg ? COL_EMERG : level);
   }
 }
@@ -794,8 +796,9 @@ static void drawCard(Canvas &c, const Settings &set, const Aircraft &a, bool at_
   } else c.textCentred(180, y + medium, line, 3, COL_ROUTE);
   snprintf(line, sizeof line, "%s  %s", a.callsign, typeShown(set, a.type));
   c.textCentred(180, y + medium + large, line, 2, COL_LABEL);
-  if (imperialUnits(set.units)) snprintf(line, sizeof line, "FL%03d %dkt %03d\xF8", a.alt_ft / 100, (int)a.speed_kt, (int)a.track_deg);
-  else snprintf(line, sizeof line, "%dm %dkm/h %03d\xF8", altitudeMeters(a.alt_ft), speedKmh(a.speed_kt), (int)a.track_deg);
+  char level[16], speed[20];
+  levelText(set, a.alt_ft, level, sizeof level); speedText(set, a.speed_kt, speed, sizeof speed);
+  snprintf(line, sizeof line, "%s %s %03d\xF8", level, speed, (int)a.track_deg);
   c.textCentred(180, y + medium + large + medium, line, 2, COL_LABEL);
 }
 
