@@ -970,8 +970,8 @@ static void tryWifi(const wifi_config_t &c, bool remember) {
 
 // Write details that have just worked to the device's store. The driver writes only what differs from the copy it has in
 // memory, and these are already there from being tried: saving them as they are reports success and stores nothing. So
-// put something else in memory first.
-static void rememberWifi(const wifi_config_t &c) {
+// put something else in memory first. Empty details are written the same way, to forget the network.
+static bool rememberWifi(const wifi_config_t &c) {
   wifi_config_t other = {}, copy = c;
   strlcpy((char *)other.sta.ssid, "-", sizeof other.sta.ssid);
   strlcpy((char *)other.sta.password, "not-a-password", sizeof other.sta.password);
@@ -979,7 +979,7 @@ static void rememberWifi(const wifi_config_t &c) {
   esp_wifi_set_storage(WIFI_STORAGE_RAM);
   esp_wifi_set_config(WIFI_IF_STA, &other);
   esp_wifi_set_storage(WIFI_STORAGE_FLASH);
-  esp_wifi_set_config(WIFI_IF_STA, &copy);
+  return esp_wifi_set_config(WIFI_IF_STA, &copy) == ESP_OK;
 }
 
 static bool savedWifi(char *ssid_out) {             // does the device already know a network?
@@ -1133,6 +1133,23 @@ static void hWifiJoin() {
   WiFi.setAutoReconnect(true);
   join_refusals = 0;
   tryWifi(join_req.wanted, false);                                         // from memory only, until it has worked
+}
+// Forget the saved network and put the setup hotspot up, leaving every other setting alone: for a radar that is moving
+// house or changing hands. Open to the same callers as joining a network, which can replace the saved details anyway.
+static void hWifiForget() {
+  touch();
+  wifi_config_t none = {};
+  if (!rememberWifi(none)) { server.send(500, "application/json", "{\"error\":\"could not clear the saved Wi-Fi details\"}"); return; }
+  memset(&join_req.old, 0, sizeof join_req.old);
+  memset(&join_req.wanted, 0, sizeof join_req.wanted);
+  join_req.ssid[0] = join_req.kept[0] = 0;
+  join_req.had_old = false;
+  join_req.state = join_req.IDLE;
+  server.send(200, "application/json", String("{\"ok\":true,\"ap\":\"") + ap_name + "\"}");
+  delay(100);                                                              // let the reply out before the radio moves
+  esp_wifi_disconnect();
+  startPortal();
+  showPortalNotes(true);                                                   // (the hotspot may have been up already, saying something else)
 }
 static void hWifiStatus() {
   static const char *names[] = {"idle", "joining", "joined", "failed"};
@@ -1651,6 +1668,7 @@ void setup() {
   server.on("/api/wifi/scan", KEYED_UNLESS_SETUP(hWifiScan));
   server.on("/api/wifi/status", KEYED_UNLESS_SETUP(hWifiStatus));
   server.on("/api/wifi", HTTP_POST, KEYED_UNLESS_SETUP(hWifiJoin));
+  server.on("/api/wifi/forget", HTTP_POST, KEYED_UNLESS_SETUP(hWifiForget));
   server.on("/api/wifi/portal", HTTP_POST, KEYED(hWifiPortal));
   server.on("/api/keep", HTTP_POST, KEYED(hKeep));
   server.on("/api/trial-again", HTTP_POST, KEYED(hTrialAgain));

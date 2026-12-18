@@ -16,7 +16,8 @@
   ul { list-style:none; margin:8px 0 0; padding:0; max-height:15em; overflow:auto; }
   li { display:flex; justify-content:space-between; gap:10px; padding:9px 4px; border-top:1px solid var(--line); cursor:pointer; }
   li small { color:var(--dim); white-space:nowrap; } .hint { color:var(--dim); font-size:14px; margin:8px 0 0; }
-  #msg { min-height:1.5em; margin:12px 0 0; } #msg.bad { color:var(--bad); } #msg.good { color:var(--accent); }
+  #msg, #fmsg { min-height:1.5em; margin:12px 0 0; } #msg.bad, #fmsg.bad { color:var(--bad); } #msg.good, #fmsg.good { color:var(--accent); }
+  #fmsg:empty { display:none; } #forget { margin-top:10px; }
   .row { display:flex; align-items:center; gap:8px; margin-top:6px; color:var(--dim); font-size:14px; }
 </style>
 <main>
@@ -26,12 +27,18 @@
     <ul id="nets"><li><span>Looking…</span></li></ul>
   </section>
   <section>
-    <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocapitalize="none" autocorrect="off" spellcheck="false">
-    <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="off">
+    <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="new-password">
     <div class="row"><input type="checkbox" id="show"><label for="show" style="margin:0">show password</label></div>
     <button class="go" id="join">Join</button>
     <p id="msg"></p>
-    <p class="hint">The password is stored on the radar only. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
+    <p class="hint">The password is stored on the radar only, and the radar never sends it back to this page: if a field is already filled in, your browser did that. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
+  </section>
+  <section>
+    <strong>Saved network</strong>
+    <p class="hint">Forget the Wi-Fi network the radar has saved. It then starts its setup hotspot; no other setting is changed.</p>
+    <button id="forget">Forget saved Wi-Fi</button>
+    <p id="fmsg"></p>
   </section>
 </main>
 <script>
@@ -74,6 +81,19 @@ $('#join').onclick = async () => {
     if (!r.ok) { say('The radar did not accept that. Check the name and password.', 'bad'); $('#join').disabled = false; return; }
   } catch (e) {}
   setTimeout(watch, 1500);
+};
+$('#forget').onclick = async () => {
+  if (!confirm('Forget the saved Wi-Fi network? The radar will leave it and start its setup hotspot.')) return;
+  const tell = (text, cls) => { const m = $('#fmsg'); m.textContent = text; m.className = cls || ''; };
+  let key = ''; try { key = localStorage.getItem('radarmash-key') || ''; } catch (e) {}   // the settings page keeps it here
+  $('#forget').disabled = true; tell('Forgetting the saved network…');
+  try {
+    const r = await fetch('/api/wifi/forget', {method:'POST', headers: key ? {'X-Key': key} : {}});
+    if (r.status === 401) tell('This radar has a control key. Enter it on the settings page first, then try again.', 'bad');
+    else if (!r.ok) tell('The radar could not forget the network. Try again.', 'bad');
+    else { const j = await r.json(); tell('Forgotten. To set the radar up again, join its hotspot' + (j.ap ? ' (' + j.ap + ')' : '') + '.', 'good'); }
+  } catch (e) { tell('The radar dropped off before it answered, which it does when it leaves the network. Look for its setup hotspot.', 'bad'); }
+  $('#forget').disabled = false;
 };
 // A phone can lose the hotspot while the radar tries a network. When it comes back, say how that went.
 fetch('/api/wifi/status').then(r => r.json()).then(s => { if (s.state === 'joining' || s.state === 'failed') watch(); }).catch(() => {});

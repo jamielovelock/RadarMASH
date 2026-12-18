@@ -379,6 +379,7 @@ static int serve(int port) {
         if (!parseWifiRequest(body.data(), body.size(), ssid, pass)) respondText(fd, "{\"error\":\"bad request\"}", "application/json", 400);
         else { fake_wifi_ssid = ssid; fake_wifi_ok = strcmp(pass, "wrongpass") != 0; fake_wifi_at = time(nullptr); respondText(fd, "{\"ok\":true}", "application/json"); }
       }
+      else if (path == "/api/wifi/forget" && post) { fake_wifi_ssid.clear(); respondText(fd, "{\"ok\":true,\"ap\":\"RadarMASH-4077\"}", "application/json"); }
       else if (path == "/api/wifi/status") {
         char esc[80]; jsonEscape(fake_wifi_ssid.c_str(), esc, sizeof esc);
         bool pending = time(nullptr) - fake_wifi_at < 3;
