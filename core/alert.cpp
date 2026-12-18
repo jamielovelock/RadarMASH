@@ -82,7 +82,8 @@ void Watch::tick(Radar &r, uint32_t now, bool enabled) {
   } else if (alerting()) {
     int km = (int)distanceKm(r.home_lat, r.home_lon, target.lat, target.lon);
     snprintf(r.alert, sizeof r.alert, "%.4s %.8s", target.squawk[0] ? target.squawk : "7700", target.callsign);
-    snprintf(r.alert2, sizeof r.alert2, "%d km away: press to look", km > 99999 ? 99999 : km);
+    if (imperialUnits(r.set.units)) snprintf(r.alert2, sizeof r.alert2, "%d mi away: press to look", distanceMiles(km));
+    else snprintf(r.alert2, sizeof r.alert2, "%d km away: press to look", km > 99999 ? 99999 : km);
   }
 }
 

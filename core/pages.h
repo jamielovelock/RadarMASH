@@ -48,8 +48,6 @@ struct Weather {
 bool parseWeather(const char *text, size_t len, Weather &out);
 const char *weatherText(int code);                    // "Light rain"; "" for a code not known
 
-enum class Units : uint8_t { MetricKmh, MetricMph, MetricKnots, Imperial, Count };   // C km/h, C mph, C knots, F mph
-
 // Night dimming. mode 0: never. 1: between sunset and sunrise (needs the weather). 2: between two set times.
 // clock_min is local minutes after midnight, or -1 if the time is not known (then it is not night).
 bool isNight(int mode, int clock_min, const Weather &wx, int start_min, int end_min);
