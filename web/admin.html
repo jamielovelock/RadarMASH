@@ -45,6 +45,7 @@
       <option value="10">10 km</option><option value="20">20 km</option><option value="40">40 km</option><option value="80">80 km</option><option value="160">160 km</option></select>
       <button data-post="/api/press">Next aircraft</button><button data-post="/api/hold">Next range</button></div>
     <div class="row"><span>Sweep speed</span><input type="range" min="2" max="30" data-k="sweep_seconds"><small data-secs="sweep_seconds"></small></div>
+    <div class="row"><span>Sweep glow</span><select data-k="sweep_glow" data-num><option value="100">Full</option><option value="50">Half</option><option value="25">Quarter</option><option value="0">None</option></select><small>shorter is faster</small></div>
     <div class="row"><span>Clock time zone</span><select data-k="utc_auto" data-bool><option value="true">from your position</option><option value="false">set by hand</option></select>
       <select data-k="utc_offset_min" data-num id="utcoff"></select></div>
     <div class="row"><span>Dim at night</span><select data-k="night" data-num><option value="0">never</option><option value="1">from sunset to sunrise</option><option value="2">between set times</option></select>

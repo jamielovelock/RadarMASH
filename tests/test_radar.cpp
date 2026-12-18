@@ -534,3 +534,119 @@ TEST(type_names_are_short_unique_and_fall_back_to_the_code) {
   CHECK(strcmp(typeShown(s, "ZZZZ"), "ZZZZ") == 0);          // not in the list: the code, as before
   CHECK(strcmp(typeShown(s, ""), "") == 0);
 }
+
+// ---- drawing only what changed ----
+namespace {
+// Draws frames the way the device does: into two strips used in turn, sending on only the cells the plan asks for.
+struct Screen {
+  Pixels shown = Pixels((size_t)SCREEN_W * SCREEN_H, 0xDEAD), strip[2];
+  std::unique_ptr<CellPlan> plan{new CellPlan()};
+  uint32_t sums[CELLS_Y][SLICES_X] = {};
+  bool first = true;
+  int turn = 0, drawn = 0;
+  void frame(Radar &r) {
+    r.prepare();
+    plan->begin();
+    Canvas notes(*plan);
+    r.draw(notes);
+    plan->finish();
+    drawn = 0;
+    for (int cy = 0; cy < CELLS_Y; cy++) {
+      Pixels &s = strip[turn ^= 1];
+      if (s.empty()) s.assign((size_t)SCREEN_W * CELL_H, 0xBEEF);
+      Canvas c(s.data(), cy * CELL_H, CELL_H);
+      c.plan = plan.get();
+      if (plan->dirty[cy]) r.draw(c);
+      for (int cx = 0; cx < CELLS_X; cx++) drawn += plan->dirty[cy] >> cx & 1;
+      Span spans[CELLS_X * 2];                             // only what changed is sent, as on the device
+      const int n = changedSpans(s.data(), plan->dirty[cy], sums[cy], first, spans);
+      CHECK(n <= CELLS_X * 2);
+      for (int i = 0; i < n; i++)
+        for (int y = 0; y < CELL_H; y++)
+          memcpy(&shown[(size_t)(cy * CELL_H + y) * SCREEN_W + spans[i].x0], &s[(size_t)y * SCREEN_W + spans[i].x0], (size_t)(spans[i].x1 - spans[i].x0 + 1) * 2);
+    }
+    first = false;
+  }
+};
+}  // namespace
+
+TEST(changes_to_high_bits_do_not_cancel_out) {
+  Pixels s((size_t)SCREEN_W * CELL_H, 0x3242);
+  const uint32_t before = sliceSum(s.data(), 15);
+  for (int a = 1; a < CELL_H; a++) {                      // two pixels a shade or the top bit different
+    Pixels p = s;
+    p[3 * CELL_W + 1] ^= 0x8000; p[(size_t)a * SCREEN_W + 3 * CELL_W + 1] ^= 0x8000;
+    CHECK(sliceSum(p.data(), 15) != before);
+  }
+}
+
+TEST(only_the_columns_that_changed_are_sent) {
+  Pixels s((size_t)SCREEN_W * CELL_H, 0x3242);
+  uint32_t sums[SLICES_X] = {};
+  Span out[CELLS_X * 2];
+  const uint32_t every = (1u << CELLS_X) - 1;
+  CHECK(changedSpans(s.data(), every, sums, true, out) == 1 && out[0].x0 == 0 && out[0].x1 == SCREEN_W - 1);
+  CHECK(changedSpans(s.data(), every, sums, false, out) == 0);
+  s[5 * SCREEN_W + 30] ^= 1; s[9 * SCREEN_W + 45] ^= 1;    // close together: one span, trimmed at both ends
+  CHECK(changedSpans(s.data(), every, sums, false, out) == 1 && out[0].x0 == 28 && out[0].x1 == 47);
+  s[30] ^= 1; s[200] ^= 1;                                 // far apart: two
+  CHECK(changedSpans(s.data(), every, sums, false, out) == 2 && out[0].x0 == 28 && out[0].x1 == 31 && out[1].x0 == 200 && out[1].x1 == 203);
+  s[59] ^= 1; s[65] ^= 1; s[80] ^= 1;                      // the cell in between was not drawn: not sent, nor crossed
+  CHECK(changedSpans(s.data(), every & ~(1u << 3), sums, false, out) == 2 && out[0].x0 == 56 && out[0].x1 == 59 && out[1].x0 == 80 && out[1].x1 == 83);
+}
+
+TEST(drawing_only_what_changed_gives_the_same_picture) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  std::unique_ptr<Logo> logo(new Logo());
+  for (int i = 0; i < LOGO_SIZE * LOGO_SIZE; i++) { logo->px[i] = (uint16_t)(i * 37); logo->alpha[i] = (uint8_t)(i * 5); }
+  struct OneLogo : LogoSource { const Logo *l; const Logo *logo(const char *) override { return l; } } logos;
+  logos.l = logo.get();
+  auto r = blankRadar();
+  r->cache = cache.get();
+  Screen screen;
+  int bad = 0, frames = 0;
+  long drawn = 0;
+  auto run = [&](int n, uint32_t step) {
+    for (int i = 0; i < n; i++, frames++) {
+      uint32_t t = 100000 + (uint32_t)frames * step;
+      if (i % 30 == 0) {                                  // a report now and then, gliding in between
+        demoTraffic(*r, 100000 + frames * 40);
+        for (int k = 0; k < r->count; k++) { Aircraft &a = r->ac[k]; a.live = true; a.fix_lat = a.lat; a.fix_lon = a.lon; a.fix_ms = t; }
+      }
+      r->tick(t);
+      screen.frame(*r);
+      drawn += screen.drawn;
+      if (screen.shown != renderWhole(*r)) bad++;
+    }
+  };
+  run(150, 33);
+  CHECK(bad == 0);
+  CHECK(drawn < 150 * CELLS_X * CELLS_Y * 6 / 10);        // and it was worth doing
+  for (int i = 0; i < TOGGLE_COUNT; i++) {                // every switch, thrown both ways on a running screen
+    bool &on = r->set.*TOGGLES[i].field, was = on;
+    on = !was; run(6, 33);
+    on = was; run(4, 33);
+  }
+  CHECK(bad == 0);
+  for (int f = 0; f < FONT_COUNT; f++) { r->set.font = (uint8_t)f; r->clock_min = (int16_t)(600 + f); run(8, 47); }
+  setFont(0); r->set.font = 0;
+  CHECK(bad == 0);
+  r->logos = &logos; r->set.card = true; run(40, 33);
+  for (int i = 0; i < LOGO_SIZE * LOGO_SIZE; i++) logo->px[i] ^= 0xFFFF;   // another logo in the same memory
+  run(10, 33);
+  r->set.card = false; run(10, 33);
+  CHECK(bad == 0);
+  snprintf(r->alert, sizeof r->alert, "7700 MAYDAY1"); snprintf(r->alert2, sizeof r->alert2, "12 km away");
+  snprintf(r->ac[0].squawk, sizeof r->ac[0].squawk, "7700"); r->ac[1].shape = Shape::Heli;
+  for (int i = 0; i < 40; i++, frames++) { r->tick(100000 + (uint32_t)frames * 33); screen.frame(*r); if (screen.shown != renderWhole(*r)) bad++; }
+  r->alert[0] = 0;
+  for (int i = 0; i < 5; i++) { r->longPress(); run(6, 33); }
+  CHECK(bad == 0);
+  r->cache = nullptr; run(5, 33);                         // the slow way, then back to the quick one
+  r->cache = cache.get(); run(5, 33);
+  CHECK(bad == 0);
+  r->set.sweep = false; run(3, 33);
+  r->set.sweep = true;
+  screen.frame(*r); screen.frame(*r);
+  CHECK(screen.drawn == 0);                               // nothing moved: nothing drawn
+}
