@@ -75,6 +75,8 @@ $('#join').onclick = async () => {
   } catch (e) {}
   setTimeout(watch, 1500);
 };
+// A phone can lose the hotspot while the radar tries a network. When it comes back, say how that went.
+fetch('/api/wifi/status').then(r => r.json()).then(s => { if (s.state === 'joining' || s.state === 'failed') watch(); }).catch(() => {});
 scan();
 </script>
 </html>
