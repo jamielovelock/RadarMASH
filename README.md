@@ -105,6 +105,8 @@ Named for Radar O'Reilly, who always heard the choppers first.
 - Five fonts, from chunky pixels to the typeface Airbus designed for cockpits.
 - Every feature has its own switch.
 - Settings are stored on the radar and survive restarts and power cuts.
+- Remembers up to five Wi-Fi networks and joins the strongest one in range, for a radar that moves between two
+  places. One can be saved on the Wi-Fi page before the radar has ever been near it.
 - Map tiles and logos are kept on the radar too, so after a restart the picture is back at once and the map servers
   are not asked again.
 
@@ -163,8 +165,8 @@ running becomes the fallback, replacing the original firmware in the other slot,
   on any reset.
 - Left untouched for 30 minutes while on trial, it goes back by itself. Holding the button for 8 seconds does the same.
 - Its updater writes only the other slot, and refuses images that are the wrong kind, too big or damaged.
-- If it cannot join Wi-Fi it puts up the setup hotspot and keeps retrying the network it knows. Over that open hotspot
-  only the Wi-Fi page can be reached, never the settings or the updater.
+- If it cannot join Wi-Fi it puts up the setup hotspot and keeps retrying the networks it knows. Over that open
+  hotspot only the Wi-Fi page can be reached, never the settings or the updater.
 
 ## Try it without a radar
 

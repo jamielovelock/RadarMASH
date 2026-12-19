@@ -11,6 +11,7 @@
 #include "../core/alert.h"
 #include "../core/config.h"
 #include "../core/control.h"
+#include "../core/networks.h"
 #include "../core/pages.h"
 #include "../core/radar.h"
 #include "admin_html.h"
@@ -50,6 +51,8 @@ static ScopeCache scope_cache;             // the same speed-up the device uses,
 static std::string fake_wifi_ssid;         // stand-ins for the device's Wi-Fi setup, so that page can be developed here
 static bool fake_wifi_ok = false;
 static time_t fake_wifi_at = 0;
+static SavedNetworks fake_known;           // (kept only while the simulator runs)
+static std::string fake_wifi_on;           // the network it makes believe it is on
 static bool save_settings = false;         // only when serving; still frames never touch the saved file
 
 static uint32_t nowMs() {
@@ -335,6 +338,7 @@ static int serve(int port) {
   sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   if (bind(s, (sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("bind/listen"); return 1; }
   printf("RadarMASH simulator: http://localhost:%d\n", port); fflush(stdout);
+  fake_known.keep("Swamp 4077", "best care anywhere", true); fake_wifi_on = "Swamp 4077";
   for (;;) {
     int fd = accept(s, nullptr, nullptr);
     if (fd < 0) continue;
@@ -369,7 +373,8 @@ static int serve(int port) {
       else if (path == "/api/alert-test" && post) { startAlertTest(); respondText(fd, "ok"); }
       else if (path == "/api/reboot" && post) respondText(fd, "ok");            // nothing to restart here
       // The simulator has no Wi-Fi to set up; these stand in for the device so the setup page can be worked on here.
-      // Any password joins, except "wrongpass", which fails the way a bad password does.
+      // Any password joins, except "wrongpass", which fails the way a bad password does. It starts off knowing one
+      // network and being on it.
       else if (path == "/wifi") respond(fd, "text/html", WIFI_HTML, sizeof WIFI_HTML - 1);
       else if (path.rfind("/api/wifi/scan", 0) == 0)
         respondText(fd, "{\"scanning\":false,\"networks\":[{\"ssid\":\"Swamp 4077\",\"rssi\":-48,\"secure\":true},{\"ssid\":\"Rosie's Bar\",\"rssi\":-71,\"secure\":false},"
@@ -377,9 +382,37 @@ static int serve(int port) {
       else if (path == "/api/wifi" && post) {
         char ssid[33], pass[65];
         if (!parseWifiRequest(body.data(), body.size(), ssid, pass)) respondText(fd, "{\"error\":\"bad request\"}", "application/json", 400);
-        else { fake_wifi_ssid = ssid; fake_wifi_ok = strcmp(pass, "wrongpass") != 0; fake_wifi_at = time(nullptr); respondText(fd, "{\"ok\":true}", "application/json"); }
+        else if (fake_known.find(ssid) < 0 && fake_known.count >= NETWORKS_MAX) respondText(fd, "{\"error\":\"full\"}", "application/json", 409);
+        else {
+          fake_wifi_ssid = ssid; fake_wifi_ok = strcmp(pass, "wrongpass") != 0; fake_wifi_at = time(nullptr);
+          if (fake_wifi_ok) { fake_known.keep(ssid, pass, true); fake_wifi_on = ssid; }
+          respondText(fd, "{\"ok\":true}", "application/json");
+        }
       }
-      else if (path == "/api/wifi/forget" && post) { fake_wifi_ssid.clear(); respondText(fd, "{\"ok\":true,\"ap\":\"RadarMASH-4077\"}", "application/json"); }
+      else if (path == "/api/wifi/saved" && !post) {
+        char buf[NETWORKS_JSON_MAX];
+        respond(fd, "application/json", buf, networksToJson(fake_known, fake_known.find(fake_wifi_on.c_str()), buf, sizeof buf));
+      }
+      else if (path == "/api/wifi/saved") {
+        char ssid[33], pass[65];
+        Kept k = parseWifiRequest(body.data(), body.size(), ssid, pass) ? fake_known.keep(ssid, pass, false) : Kept::Bad;
+        if (k == Kept::Bad) respondText(fd, "{\"error\":\"bad request\"}", "application/json", 400);
+        else if (k == Kept::Full || k == Kept::Proven) respondText(fd, k == Kept::Full ? "{\"error\":\"full\"}" : "{\"error\":\"proven\"}", "application/json", 409);
+        else respondText(fd, "{\"ok\":true}", "application/json");
+      }
+      else if (path == "/api/wifi/remove" && post) {
+        int i = networkToRemove(body.data(), body.size(), fake_known);
+        if (i < 0) respondText(fd, "{\"error\":\"bad request\"}", "application/json", 400);
+        else {
+          if (fake_wifi_on == fake_known.net[i].ssid) fake_wifi_on.clear();
+          fake_known.remove(i);
+          respondText(fd, "{\"ok\":true}", "application/json");
+        }
+      }
+      else if (path == "/api/wifi/forget" && post) {
+        fake_wifi_ssid.clear(); fake_wifi_on.clear(); fake_known = SavedNetworks();
+        respondText(fd, "{\"ok\":true,\"ap\":\"RadarMASH-4077\"}", "application/json");
+      }
       else if (path == "/api/wifi/status") {
         char esc[80]; jsonEscape(fake_wifi_ssid.c_str(), esc, sizeof esc);
         bool pending = time(nullptr) - fake_wifi_at < 3;
