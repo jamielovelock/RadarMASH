@@ -18,6 +18,7 @@
   li small { color:var(--dim); white-space:nowrap; } .hint { color:var(--dim); font-size:14px; margin:8px 0 0; }
   #msg, #fmsg { min-height:1.5em; margin:12px 0 0; } #msg.bad, #fmsg.bad { color:var(--bad); } #msg.good, #fmsg.good { color:var(--accent); }
   #fmsg:empty { display:none; } #forget { margin-top:10px; }
+  #saved li { cursor:default; align-items:center; } #saved li span { flex:1; overflow-wrap:anywhere; } #saved button { padding:4px 10px; font-size:14px; }
   .row { display:flex; align-items:center; gap:8px; margin-top:6px; color:var(--dim); font-size:14px; }
 </style>
 <main>
@@ -30,14 +31,17 @@
     <label for="ssid">Network name</label><input type="text" id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
     <label for="pass">Password</label><input type="password" id="pass" maxlength="63" autocomplete="new-password">
     <div class="row"><input type="checkbox" id="show"><label for="show" style="margin:0">show password</label></div>
-    <button class="go" id="join">Join</button>
+    <button class="go" id="join">Join</button> <button id="save">Save without joining</button>
     <p id="msg"></p>
+    <p class="hint">Save without joining is for a network that is not here: one at another house, say, typed in before the radar goes there. The radar cannot check those details until it gets there.</p>
     <p class="hint">The password is stored on the radar only, and the radar never sends it back to this page: if a field is already filled in, your browser did that. Networks on 2.4 GHz only: the radar cannot see 5 GHz ones.</p>
   </section>
   <section>
-    <strong>Saved network</strong>
-    <p class="hint">Forget the Wi-Fi network the radar has saved. It then starts its setup hotspot; no other setting is changed.</p>
-    <button id="forget">Forget saved Wi-Fi</button>
+    <strong>Saved networks</strong>
+    <ul id="saved"><li><span>Looking…</span></li></ul>
+    <p class="hint" id="room">The radar joins whichever of its saved networks is in range, the strongest first.</p>
+    <p class="hint">Forget every Wi-Fi network the radar has saved. It then starts its setup hotspot; no other setting is changed.</p>
+    <button id="forget">Forget all saved Wi-Fi</button>
     <p id="fmsg"></p>
   </section>
 </main>
@@ -45,6 +49,13 @@
 const $ = s => document.querySelector(s);
 const bars = r => r > -55 ? 'strong' : r > -70 ? 'good' : r > -80 ? 'weak' : 'very weak';
 function say(text, cls) { const m = $('#msg'); m.textContent = text; m.className = cls || ''; }
+function tell(text, cls) { const m = $('#fmsg'); m.textContent = text; m.className = cls || ''; }
+function keyed(headers) {                     // the settings page keeps the control key here, if the radar has one
+  let key = ''; try { key = localStorage.getItem('radarmash-key') || ''; } catch (e) {}
+  return key ? {...headers, 'X-Key': key} : headers || {};
+}
+const NEEDS_KEY = 'This radar has a control key. Enter it on the settings page first, then try again.';
+const FULL = 'The radar has no room for another network. Remove a saved one first.';
 async function scan() {
   try {
     const j = await (await fetch('/api/wifi/scan')).json(), ul = $('#nets');
@@ -60,11 +71,40 @@ async function scan() {
     if (j.scanning) setTimeout(scan, 2000);
   } catch (e) { setTimeout(scan, 3000); }
 }
+// The networks the radar has saved. Names only: it does not send passwords.
+async function saved() {
+  const ul = $('#saved'), line = text => { const li = document.createElement('li'), a = document.createElement('span'); a.textContent = text; li.append(a); ul.replaceChildren(li); };
+  try {
+    const r = await fetch('/api/wifi/saved', {headers: keyed()});
+    if (r.status === 401) { line(NEEDS_KEY); return; }
+    const j = await r.json();
+    if (!j.networks.length) line('None yet.'); else ul.textContent = '';
+    j.networks.forEach((n, i) => {
+      const li = document.createElement('li'), a = document.createElement('span'), b = document.createElement('small'), x = document.createElement('button');
+      a.textContent = n.ssid; b.textContent = n.joined ? 'joined now' : n.proven ? '' : 'not joined yet';
+      x.textContent = 'Remove'; x.onclick = () => remove(i, n);
+      li.append(a, b, x); ul.append(li);
+    });
+    $('#room').textContent = 'The radar joins whichever of its saved networks is in range, the strongest first. It keeps up to ' + j.max + (j.networks.length >= j.max ? ': remove one to make room for another.' : '.');
+  } catch (e) { line('Could not read the list from the radar.'); }
+}
+async function remove(n, net) {
+  if (!confirm(net.joined ? 'Remove ' + net.ssid + '? The radar is on it now: it will leave, and join another saved network if one is in range.' : 'Remove ' + net.ssid + ' from the saved networks?')) return;
+  tell('Removing ' + net.ssid + '…');
+  try {
+    const r = await fetch('/api/wifi/remove', {method:'POST', headers: keyed({'Content-Type':'application/json'}), body: JSON.stringify({n, ssid: net.ssid})});
+    if (r.status === 401) tell(NEEDS_KEY, 'bad');
+    else if (!r.ok) tell('The radar could not remove ' + net.ssid + '. Try again.', 'bad');
+    else tell('Removed ' + net.ssid + '.' + (net.joined ? ' The radar has left it.' : ''), 'good');
+  } catch (e) { tell('The radar dropped off before it answered, which it does when it leaves the network.', 'bad'); }
+  saved();
+}
 async function watch() {
   try {
     const s = await (await fetch('/api/wifi/status')).json();
     if (s.state === 'joining') { say('Joining ' + s.ssid + '…'); setTimeout(watch, 1500); return; }
     $('#join').disabled = false;
+    saved();
     if (s.state === 'joined') say('Joined ' + s.ssid + '. The radar is now at http://' + s.ip + '/ (or http://radarmash.local/). Put this phone or computer back on that network to reach it.', 'good');
     else if (s.state === 'failed') say('Could not join ' + s.ssid + '. Check the password and try again.' + (s.kept ? ' The radar has gone back to ' + s.kept + '.' : ''), 'bad');
   } catch (e) { setTimeout(watch, 2000); }   // the radar changes channel while joining, which can drop this page for a moment
@@ -78,25 +118,42 @@ $('#join').onclick = async () => {
   $('#join').disabled = true; say('Joining ' + ssid + '…');
   try {
     const r = await fetch('/api/wifi', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ssid, pass})});
-    if (!r.ok) { say('The radar did not accept that. Check the name and password.', 'bad'); $('#join').disabled = false; return; }
+    if (!r.ok) { say(r.status === 409 ? FULL : 'The radar did not accept that. Check the name and password.', 'bad'); $('#join').disabled = false; return; }
   } catch (e) {}
   setTimeout(watch, 1500);
 };
-$('#forget').onclick = async () => {
-  if (!confirm('Forget the saved Wi-Fi network? The radar will leave it and start its setup hotspot.')) return;
-  const tell = (text, cls) => { const m = $('#fmsg'); m.textContent = text; m.className = cls || ''; };
-  let key = ''; try { key = localStorage.getItem('radarmash-key') || ''; } catch (e) {}   // the settings page keeps it here
-  $('#forget').disabled = true; tell('Forgetting the saved network…');
+$('#save').onclick = async () => {
+  const ssid = $('#ssid').value, pass = $('#pass').value;
+  if (!ssid) { say('Type the network name.', 'bad'); return; }
+  if (pass.length && pass.length < 8) { say('Wi-Fi passwords are at least 8 characters.', 'bad'); return; }
+  $('#save').disabled = true; say('Saving ' + ssid + '…');
   try {
-    const r = await fetch('/api/wifi/forget', {method:'POST', headers: key ? {'X-Key': key} : {}});
-    if (r.status === 401) tell('This radar has a control key. Enter it on the settings page first, then try again.', 'bad');
-    else if (!r.ok) tell('The radar could not forget the network. Try again.', 'bad');
+    const r = await fetch('/api/wifi/saved', {method:'POST', headers: keyed({'Content-Type':'application/json'}), body:JSON.stringify({ssid, pass})});
+    const why = r.ok ? '' : (await r.json().catch(() => ({}))).error;
+    if (r.ok) { say('Saved ' + ssid + ' without joining it. The radar will try these details when it finds that network.', 'good'); $('#pass').value = ''; }
+    else if (r.status === 401) say(NEEDS_KEY, 'bad');
+    else if (why === 'full') say(FULL, 'bad');
+    else if (why === 'proven') say('The radar has already joined ' + ssid + ' with the details it has, and keeps those. To change its password, join it from here.', 'bad');
+    else say('The radar did not accept that. Check the name and password.', 'bad');
+  } catch (e) { say('The radar did not answer. Try again.', 'bad'); }
+  $('#save').disabled = false;
+  saved();
+};
+$('#forget').onclick = async () => {
+  if (!confirm('Forget every saved Wi-Fi network? The radar will leave the one it is on and start its setup hotspot.')) return;
+  $('#forget').disabled = true; tell('Forgetting the saved networks…');
+  try {
+    const r = await fetch('/api/wifi/forget', {method:'POST', headers: keyed()});
+    if (r.status === 401) tell(NEEDS_KEY, 'bad');
+    else if (!r.ok) tell('The radar could not forget its networks. Try again.', 'bad');
     else { const j = await r.json(); tell('Forgotten. To set the radar up again, join its hotspot' + (j.ap ? ' (' + j.ap + ')' : '') + '.', 'good'); }
   } catch (e) { tell('The radar dropped off before it answered, which it does when it leaves the network. Look for its setup hotspot.', 'bad'); }
   $('#forget').disabled = false;
+  saved();
 };
 // A phone can lose the hotspot while the radar tries a network. When it comes back, say how that went.
 fetch('/api/wifi/status').then(r => r.json()).then(s => { if (s.state === 'joining' || s.state === 'failed') watch(); }).catch(() => {});
 scan();
+saved();
 </script>
 </html>
