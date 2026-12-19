@@ -968,7 +968,7 @@ static void onWifiLost(arduino_event_id_t, arduino_event_info_t info) {
   const wifi_event_sta_disconnected_t &d = info.wifi_sta_disconnected;
   if (d.reason != WIFI_REASON_ASSOC_LEAVE && (!d.ssid_len || (d.ssid_len == strlen(hunt_ssid) && memcmp(d.ssid, hunt_ssid, d.ssid_len) == 0)))
     hunt_drops = hunt_drops + 1;                    // (leaving is our own doing, and may be the network before this one)
-  switch (info.wifi_sta_disconnected.reason) {      // which one a wrong password gives depends on the router
+  switch (d.reason) {                               // which one a wrong password gives depends on the router
     case WIFI_REASON_AUTH_FAIL: join_refusals = join_refusals + 10; break;           // a plain no
     case WIFI_REASON_MIC_FAILURE: case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
     case WIFI_REASON_HANDSHAKE_TIMEOUT: join_refusals = join_refusals + 5; break;    // a wrong password, or once in a while a bad signal
@@ -987,6 +987,10 @@ static void tryWifi(const wifi_config_t &c, bool remember) {
   wifi_config_t copy = c;
   esp_wifi_set_config(WIFI_IF_STA, &copy);
   if (c.sta.ssid[0]) esp_wifi_connect();
+}
+static void dropWifi() {                            // leave the network and the details in hand; what is stored stays
+  tryWifi({}, false);
+  esp_wifi_set_storage(WIFI_STORAGE_FLASH);
 }
 
 // Write details that have just worked to the device's store. The driver writes only what differs from the copy it has in
@@ -1009,7 +1013,7 @@ static bool rememberWifi(const wifi_config_t &c) {
 static bool savedWifi(char *ssid_out) {             // the network the driver has in hand: the one it is on, or is trying
   wifi_config_t wc = {};
   if (esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK || !wc.sta.ssid[0]) return false;
-  if (ssid_out) { memcpy(ssid_out, wc.sta.ssid, 32); ssid_out[32] = 0; }
+  memcpy(ssid_out, wc.sta.ssid, 32); ssid_out[32] = 0;
   return true;
 }
 
@@ -1200,11 +1204,7 @@ static void wifiTick(uint32_t now) {
       }
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
       if (join_req.had_old) tryWifi(join_req.old, true);                   // back to what worked (still in the store, untouched)
-      else {                                                               // forget them, or the next try would take them for details that worked
-        wifi_config_t none = {};
-        tryWifi(none, false);
-        esp_wifi_set_storage(WIFI_STORAGE_FLASH);
-      }
+      else dropWifi();                                                     // or the next try would take them for details that worked
       wifi_retry_ms = now;
     }
     return;
@@ -1337,15 +1337,14 @@ static void hWifiRemove() {
   next.remove(i);
   // Out of the driver's store first: left there, it would be back in the list at the next start. If the radar is on
   // another network, that one takes its place there (and stays the one in hand).
-  wifi_config_t none = {}, instead = {};
+  wifi_config_t instead = {};
   if (!in_hand && WiFi.status() == WL_CONNECTED) esp_wifi_get_config(WIFI_IF_STA, &instead);
   if ((strcmp(wifi_stored, gone) == 0 && !rememberWifi(instead)) || !storeKnown(next)) { server.send(500, "application/json", "{\"error\":\"could not remove the Wi-Fi details\"}"); return; }
   if (strncmp((const char *)join_req.old.sta.ssid, gone, 32) == 0) join_req.had_old = false;   // nor is it one to go back to
   server.send(200, "application/json", "{\"ok\":true}");
   if (!in_hand) return;
   delay(100);                                                              // let the reply out before the radio moves
-  tryWifi(none, false);
-  esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+  dropWifi();
   if (!known.count) { startPortal(); showPortalNotes(true); }
   else if (!portal) startHunt(millis());
 }
@@ -1594,7 +1593,6 @@ static void hBench() {
 static void hStatus() {
   const esp_partition_t *b = esp_ota_get_boot_partition();
   char net[33] = "", net_esc[80];
-  bool wifi_saved = known.count > 0;
   savedWifi(net);
   jsonEscape(net, net_esc, sizeof net_esc);
   Lock lock;
@@ -1607,7 +1605,7 @@ static void hStatus() {
   j += ",\"boot\":\"" + String(b ? b->label : "?") + "\",\"other\":\"" + String(other_p ? other_p->label : "none") + "\",\"arm_err\":" + String((int)arm_err);
   j += ",\"frame_ms\":" + String(frame_ms) + ",\"frames\":" + String(frames) + ",\"brightness\":" + String(brightness);
   j += ",\"feed_count\":" + String(feed_count) + ",\"feed_errors\":" + String(feed_errors) + ",\"lookups\":" + String(lookups) + ",\"second_opinions\":" + String(second_opinions) + ",\"routes_rejected\":" + String(routes_rejected);
-  j += ",\"home_set\":" + String(cfg.home_set ? "true" : "false") + ",\"wifi_saved\":" + String(wifi_saved ? "true" : "false");
+  j += ",\"home_set\":" + String(cfg.home_set ? "true" : "false") + ",\"wifi_saved\":" + String(known.count ? "true" : "false");
   j += ",\"wifi\":\"" + String(WiFi.status() == WL_CONNECTED ? net_esc : "") + "\",\"portal\":" + String(portal ? "true" : "false") + ",\"ap\":\"" + String(ap_name) + "\"";
   j += ",\"map\":" + String(radar.map ? "true" : "false") + ",\"map_zoom\":" + String(map_front ? map_front->zoom : -1);
   j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
