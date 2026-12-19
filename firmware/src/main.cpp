@@ -9,9 +9,9 @@
 //  - Unconfirmed and left alone for 30 minutes, it restarts (back to the other slot).
 //  - /ota writes only the other slot. Before erasing it, this image confirms itself: by then it has joined Wi-Fi and is
 //    receiving the upload, and a half-written slot must never be the only thing left. /ota/dry receives without writing.
-//  - Wi-Fi: it joins the network the device already knows. If it cannot, it puts up its own setup hotspot (and keeps
-//    retrying the known network). Requests arriving over that open hotspot can only reach the Wi-Fi setup page, never
-//    the settings or the updater.
+//  - Wi-Fi: it joins the strongest of the networks the device already knows. If it cannot join any, it puts up its own
+//    setup hotspot (and keeps retrying the known networks). Requests arriving over that open hotspot can only reach the
+//    Wi-Fi setup page, never the settings or the updater.
 //  - The map and the fast drawing path live in the external memory (PSRAM). If that is ever missing the radar still runs,
 //    more slowly and without a map.
 #include <Arduino.h>
@@ -43,6 +43,7 @@
 #include "control.h"
 #include "feed.h"
 #include "flash_mode.h"
+#include "networks.h"
 #include "panel_init.h"
 #include "pages.h"
 #include "radar.h"
@@ -961,7 +962,12 @@ static struct {
   bool had_old = false;
 } join_req;
 static volatile int join_refusals = 0;              // how firmly the network has turned the new password down: 10 is a no
+static char hunt_ssid[33] = "";                     // the known network being tried (see startHunt), and whether that
+static volatile int hunt_drops = 0;                 // try has come to nothing
 static void onWifiLost(arduino_event_id_t, arduino_event_info_t info) {
+  const wifi_event_sta_disconnected_t &d = info.wifi_sta_disconnected;
+  if (d.reason != WIFI_REASON_ASSOC_LEAVE && (!d.ssid_len || (d.ssid_len == strlen(hunt_ssid) && memcmp(d.ssid, hunt_ssid, d.ssid_len) == 0)))
+    hunt_drops = hunt_drops + 1;                    // (leaving is our own doing, and may be the network before this one)
   switch (info.wifi_sta_disconnected.reason) {      // which one a wrong password gives depends on the router
     case WIFI_REASON_AUTH_FAIL: join_refusals = join_refusals + 10; break;           // a plain no
     case WIFI_REASON_MIC_FAILURE: case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
@@ -986,6 +992,7 @@ static void tryWifi(const wifi_config_t &c, bool remember) {
 // Write details that have just worked to the device's store. The driver writes only what differs from the copy it has in
 // memory, and these are already there from being tried: saving them as they are reports success and stores nothing. So
 // put something else in memory first. Empty details are written the same way, to forget the network.
+static char wifi_stored[33] = "";                   // the name of the network in that store
 static bool rememberWifi(const wifi_config_t &c) {
   wifi_config_t other = {}, copy = c;
   strlcpy((char *)other.sta.ssid, "-", sizeof other.sta.ssid);
@@ -994,14 +1001,132 @@ static bool rememberWifi(const wifi_config_t &c) {
   esp_wifi_set_storage(WIFI_STORAGE_RAM);
   esp_wifi_set_config(WIFI_IF_STA, &other);
   esp_wifi_set_storage(WIFI_STORAGE_FLASH);
-  return esp_wifi_set_config(WIFI_IF_STA, &copy) == ESP_OK;
+  if (esp_wifi_set_config(WIFI_IF_STA, &copy) != ESP_OK) return false;
+  memcpy(wifi_stored, c.sta.ssid, 32);
+  return true;
 }
 
-static bool savedWifi(char *ssid_out) {             // does the device already know a network?
+static bool savedWifi(char *ssid_out) {             // the network the driver has in hand: the one it is on, or is trying
   wifi_config_t wc = {};
   if (esp_wifi_get_config(WIFI_IF_STA, &wc) != ESP_OK || !wc.sta.ssid[0]) return false;
   if (ssid_out) { memcpy(ssid_out, wc.sta.ssid, 32); ssid_out[32] = 0; }
   return true;
+}
+
+// ---- the networks it knows ----
+// The driver's store holds one network. The list of all the known ones, up to NETWORKS_MAX, is kept beside the settings
+// in RadarMASH's own store, and the driver's store goes on holding the one joined last: that is where the original
+// firmware and RadarMASH up to 0.3.0 look, and so they still find a network that works.
+static Preferences prefs;                           // RadarMASH's own store (NVS, under its own name)
+static SavedNetworks known;
+static bool storeKnown(const SavedNetworks &list) {
+  uint8_t buf[NETWORKS_BYTES_MAX];
+  size_t n = networksToBytes(list, buf, sizeof buf);
+  if (!n || prefs.putBytes("networks", buf, n) != n) return false;
+  known = list;
+  return true;
+}
+// Details that have worked go in the list, unless they are there already. True if the list changed. (If it cannot be
+// saved it is still the list until the next start, when the driver's store gives this network back.)
+static bool provenWifi(const wifi_config_t &c) {
+  char ssid[33] = "", pass[65] = "";                // in the driver's copy a full-length name or password has no zero byte after it
+  memcpy(ssid, c.sta.ssid, 32); memcpy(pass, c.sta.password, 64);
+  SavedNetworks next = known;
+  Kept k = next.keep(ssid, pass, true);
+  if (k == Kept::Full) {                            // (only after another firmware has joined one more: joining from here is refused when full)
+    next.remove(NETWORKS_MAX - 1);
+    k = next.keep(ssid, pass, true);
+  }
+  if (k != Kept::Yes) return false;
+  if (!storeKnown(next)) known = next;
+  return true;
+}
+// On a network: note that its details work, and make it the one in the driver's store.
+static void wifiWorked(const wifi_config_t &c) {
+  if (!c.sta.ssid[0]) return;
+  if (provenWifi(c) || strncmp(wifi_stored, (const char *)c.sta.ssid, 32) != 0) rememberWifi(c);
+}
+static void loadKnown() {
+  uint8_t buf[NETWORKS_BYTES_MAX];
+  networksFromBytes(buf, prefs.getBytes("networks", buf, sizeof buf), known);
+  // What the driver's store holds joins the list: it is the one network of a radar that ran 0.3.0 or the original
+  // firmware until now, and whichever put it there has been on it.
+  wifi_config_t stored = {};
+  if (esp_wifi_get_config(WIFI_IF_STA, &stored) != ESP_OK || !stored.sta.ssid[0]) return;
+  memcpy(wifi_stored, stored.sta.ssid, 32);
+  provenWifi(stored);
+}
+static void tryKnown(const SavedNetwork &k) {
+  wifi_config_t c = {};
+  memcpy(c.sta.ssid, k.ssid, strlen(k.ssid)); memcpy(c.sta.password, k.pass, strlen(k.pass));
+  tryWifi(c, false);
+}
+
+// Looking for a known network. With more than one to choose from, a look round first for which are in range; then each
+// is tried in turn, the strongest first, and those not seen after them (a network that hides its name never is). The
+// driver's own retrying is off meanwhile: it knows only the one network it has in hand, and the radio will not look
+// round while it is busy with that.
+// All of this takes the radio off the hotspot's channel, a few seconds for the look round and for each network that
+// turns out not to be there. So with the hotspot up, the ones not seen get their turn only every fourth time: a phone
+// has to be able to find the hotspot and join it in between.
+static struct {
+  enum State { IDLE, LOOKING, TRYING } state = IDLE;
+  uint8_t order[NETWORKS_MAX];
+  int count = 0, at = 0;
+  uint32_t started = 0, rounds = 0;
+} hunt;
+static void startHunt(uint32_t now) {
+  wifi_retry_ms = now;
+  if (!known.count) return;
+  WiFi.setAutoReconnect(false);
+  esp_wifi_disconnect();
+  hunt.count = 0; hunt.started = now; hunt.state = hunt.LOOKING;
+  if (known.count == 1 || WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) hunt.count = joinOrder(known, nullptr, hunt.order);   // nothing to choose, or no way to
+}
+static void stopHunt(uint32_t now) {
+  if (hunt.state == hunt.IDLE) return;
+  hunt.state = hunt.IDLE;
+  hunt_ssid[0] = 0;
+  wifi_retry_ms = now;
+  WiFi.setAutoReconnect(!portal);                   // (with the hotspot up it stays off: see startPortal)
+}
+static void huntTick(uint32_t now) {
+  if (hunt.state == hunt.IDLE) return;
+  if (WiFi.status() == WL_CONNECTED) { stopHunt(now); return; }
+  if (portal && WiFi.softAPgetStationNum() > 0) {   // somebody has come to the hotspot: get the radio back to them at once
+    esp_wifi_scan_stop();
+    esp_wifi_disconnect();
+    stopHunt(now);
+    return;
+  }
+  if (hunt.state == hunt.LOOKING) {
+    if (!hunt.count) {
+      int n = WiFi.scanComplete();
+      if (n == WIFI_SCAN_RUNNING && !waited(now, hunt.started, 10000)) return;
+      int rssi[NETWORKS_MAX], seen = 0;
+      for (int &r : rssi) r = NOT_SEEN;
+      for (int i = 0; i < n; i++) {
+        int k = known.find(WiFi.SSID(i).c_str());
+        if (k < 0) continue;
+        if (rssi[k] == NOT_SEEN) seen++;
+        if (WiFi.RSSI(i) > rssi[k]) rssi[k] = WiFi.RSSI(i);
+      }
+      WiFi.scanDelete();                            // not kept for the setup page: memory is short
+      hunt.count = joinOrder(known, rssi, hunt.order);
+      if (portal && n >= 0 && hunt.rounds++ % 4) hunt.count = seen;
+    }
+    hunt.at = -1;
+  } else if (!hunt_drops && !waited(now, hunt.started, 15000)) return;   // this one is still being tried
+  if (++hunt.at < hunt.count) {
+    const SavedNetwork &k = known.net[hunt.order[hunt.at]];
+    hunt.state = hunt.TRYING; hunt.started = now;
+    memcpy(hunt_ssid, k.ssid, sizeof hunt_ssid);
+    hunt_drops = 0;
+    tryKnown(k);
+    return;
+  }
+  stopHunt(now);                                    // none of them: wifiTick() starts another look later
+  if (!portal) tryKnown(known.net[hunt.order[0]]);  // and until then the driver keeps retrying the likeliest
 }
 
 static void showPortalNotes(bool show) {            // the setup instructions on the radar's own screen
@@ -1045,6 +1170,8 @@ static void wifiTick(uint32_t now) {
     if (!wifi_ok_since) {
       wifi_ok_since = now | 1;
       if (portal) showPortalNotes(false);                                  // joined: the hotspot stays up only until the page has heard
+      wifi_config_t on = {};                                               // (a network asked for from the page is seen to below)
+      if (join_req.state != join_req.JOINING && esp_wifi_get_config(WIFI_IF_STA, &on) == ESP_OK) wifiWorked(on);
     }
     wifi_lost_since = 0;
     if (!mdns_up) {
@@ -1061,7 +1188,7 @@ static void wifiTick(uint32_t now) {
   if (join_req.state == join_req.JOINING) {
     if (up) {
       join_req.state = join_req.JOINED;
-      rememberWifi(join_req.wanted);                                       // it works: now remember it
+      wifiWorked(join_req.wanted);                                         // it works: now remember it
       join_req.had_old = false;                                            // these are the details to go back to from now on
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
     } else if (join_refusals >= 10 || (int32_t)(now - join_req.started) > 20000) {
@@ -1083,15 +1210,15 @@ static void wifiTick(uint32_t now) {
     return;
   }
   if (portal && up && joined_told_ms && (int32_t)(now - joined_told_ms) > 3000) stopPortal();   // joined, and the page has said so: done
-  if (portal && up && now - wifi_ok_since > 45000 && (int32_t)(now - portal_hold_until) > 0) stopPortal();   // back on a network with nobody told (the known one returned, or the page went away)
-  if (!portal && !up && now - wifi_lost_since > 60000) startPortal();      // the network has gone: offer setup, keep trying
-  if (portal && !up && WiFi.softAPgetStationNum() == 0 && now - wifi_retry_ms > 30000) {
-    wifi_retry_ms = now;                                                   // nobody is using the hotspot: try the known network
-    wifi_config_t known = {};
-    esp_wifi_set_storage(WIFI_STORAGE_FLASH);
-    if (join_req.had_old) tryWifi(join_req.old, true);
-    else if (esp_wifi_get_config(WIFI_IF_STA, &known) == ESP_OK && known.sta.ssid[0]) esp_wifi_connect();
-  }
+  if (portal && up && waited(now, wifi_ok_since, 45000) && (int32_t)(now - portal_hold_until) > 0) stopPortal();   // back on a network with nobody told (the known one returned, or the page went away)
+  huntTick(now);
+  bool hunting = hunt.state != hunt.IDLE;
+  if (!portal && !up && !hunting && waited(now, wifi_lost_since, 60000)) startPortal();   // the network has gone: offer setup, keep trying
+  // Still on no network: look for the known ones again. With the hotspot up, only while nobody is using it. Without it
+  // the driver is retrying the network it was on, which is all there is to do if that is the only one; with others to
+  // choose from it gets 20 seconds first.
+  bool may_look = portal ? WiFi.softAPgetStationNum() == 0 : known.count > 1 && waited(now, wifi_lost_since, 20000);
+  if (!up && !hunting && may_look && waited(now, wifi_retry_ms, 30000)) startHunt(now);
 }
 
 // Put the setup hotspot up for five minutes while still on the home network, to try the setup page from a phone.
@@ -1107,7 +1234,7 @@ static void hWifiScan() {
   if (n == WIFI_SCAN_FAILED || (server.hasArg("fresh") && n != WIFI_SCAN_RUNNING)) {
     // The radio will not scan while it is busy trying to join a network, and when the known network is wrong or gone it
     // is always trying. Stop that first; the retry in wifiTick() starts it again later.
-    if (WiFi.status() != WL_CONNECTED && join_req.state != join_req.JOINING) { esp_wifi_disconnect(); wifi_retry_ms = millis(); }
+    if (WiFi.status() != WL_CONNECTED && join_req.state != join_req.JOINING) { stopHunt(millis()); esp_wifi_disconnect(); wifi_retry_ms = millis(); }
     WiFi.scanDelete();
     n = WiFi.scanNetworks(true) == WIFI_SCAN_FAILED ? WIFI_SCAN_FAILED : WIFI_SCAN_RUNNING;
   }
@@ -1131,8 +1258,12 @@ static void hWifiJoin() {
   String body = server.arg("plain");
   char ssid[33], pass[65];
   if (!parseWifiRequest(body.c_str(), body.length(), ssid, pass)) { server.send(400, "application/json", "{\"error\":\"bad request\"}"); return; }
-  if (join_req.state != join_req.JOINING)                                  // (while joining, the current details are the untried ones)
-    join_req.had_old = esp_wifi_get_config(WIFI_IF_STA, &join_req.old) == ESP_OK && join_req.old.sta.ssid[0] != 0;
+  if (known.find(ssid) < 0 && known.count >= NETWORKS_MAX) { server.send(409, "application/json", "{\"error\":\"full\"}"); return; }   // no room to remember it
+  stopHunt(millis());
+  // Only a network it is on now is one to go back to: off every network, the details in hand are just the last ones
+  // tried. (And while joining, they are the untried ones.)
+  if (join_req.state != join_req.JOINING)
+    join_req.had_old = WiFi.status() == WL_CONNECTED && esp_wifi_get_config(WIFI_IF_STA, &join_req.old) == ESP_OK && join_req.old.sta.ssid[0] != 0;
   join_req.kept[0] = 0;
   if (join_req.had_old) { memcpy(join_req.kept, join_req.old.sta.ssid, 32); join_req.kept[32] = 0; }
   memcpy(join_req.ssid, ssid, sizeof join_req.ssid);
@@ -1149,12 +1280,14 @@ static void hWifiJoin() {
   join_refusals = 0;
   tryWifi(join_req.wanted, false);                                         // from memory only, until it has worked
 }
-// Forget the saved network and put the setup hotspot up, leaving every other setting alone: for a radar that is moving
+// Forget every saved network and put the setup hotspot up, leaving every other setting alone: for a radar that is moving
 // house or changing hands. Open to the same callers as joining a network, which can replace the saved details anyway.
 static void hWifiForget() {
   touch();
+  stopHunt(millis());
+  if (WiFi.status() != WL_CONNECTED) esp_wifi_disconnect();                // (the driver takes no new details while it is busy joining)
   wifi_config_t none = {};
-  if (!rememberWifi(none)) { server.send(500, "application/json", "{\"error\":\"could not clear the saved Wi-Fi details\"}"); return; }
+  if (!rememberWifi(none) || !storeKnown(SavedNetworks())) { server.send(500, "application/json", "{\"error\":\"could not clear the saved Wi-Fi details\"}"); return; }
   memset(&join_req.old, 0, sizeof join_req.old);
   memset(&join_req.wanted, 0, sizeof join_req.wanted);
   join_req.ssid[0] = join_req.kept[0] = 0;
@@ -1165,6 +1298,56 @@ static void hWifiForget() {
   esp_wifi_disconnect();
   startPortal();
   showPortalNotes(true);                                                   // (the hotspot may have been up already, saying something else)
+}
+// The saved networks, for the Wi-Fi page: names only.
+static void hWifiSaved() {
+  char on[33] = "", buf[NETWORKS_JSON_MAX];
+  bool up = WiFi.status() == WL_CONNECTED && savedWifi(on);
+  networksToJson(known, up ? known.find(on) : -1, buf, sizeof buf);
+  server.send(200, "application/json", buf);
+}
+// Save a network without joining it: one that is somewhere else, for a radar that will be taken there. Its details
+// stay unproven until the radar first joins it, and cannot replace details that have worked.
+static void hWifiSave() {
+  touch();
+  String body = server.arg("plain");
+  char ssid[33], pass[65];
+  if (!parseWifiRequest(body.c_str(), body.length(), ssid, pass)) { server.send(400, "application/json", "{\"error\":\"bad request\"}"); return; }
+  SavedNetworks next = known;
+  Kept k = next.keep(ssid, pass, false);
+  memset(pass, 0, sizeof pass);
+  // (A network being joined just now has its place spoken for, if it is new.)
+  if (k == Kept::Yes && next.count >= NETWORKS_MAX && join_req.state == join_req.JOINING && next.find(join_req.ssid) < 0) k = Kept::Full;
+  if (k == Kept::Full || k == Kept::Proven) { server.send(409, "application/json", k == Kept::Full ? "{\"error\":\"full\"}" : "{\"error\":\"proven\"}"); return; }
+  if (k == Kept::Yes && !storeKnown(next)) { server.send(500, "application/json", "{\"error\":\"could not save the Wi-Fi details\"}"); return; }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+// Remove one saved network and keep the rest. If the radar is on it, it leaves and looks for the others.
+static void hWifiRemove() {
+  touch();
+  String body = server.arg("plain");
+  int i = networkToRemove(body.c_str(), body.length(), known);
+  if (i < 0) { server.send(400, "application/json", "{\"error\":\"bad request\"}"); return; }
+  stopHunt(millis());                                                      // (its order goes by places in the list)
+  if (WiFi.status() != WL_CONNECTED) esp_wifi_disconnect();                // (the driver takes no new details while it is busy joining)
+  char gone[33], on[33] = "";
+  memcpy(gone, known.net[i].ssid, sizeof gone);
+  bool in_hand = savedWifi(on) && strcmp(on, gone) == 0;
+  SavedNetworks next = known;
+  next.remove(i);
+  // Out of the driver's store first: left there, it would be back in the list at the next start. If the radar is on
+  // another network, that one takes its place there (and stays the one in hand).
+  wifi_config_t none = {}, instead = {};
+  if (!in_hand && WiFi.status() == WL_CONNECTED) esp_wifi_get_config(WIFI_IF_STA, &instead);
+  if ((strcmp(wifi_stored, gone) == 0 && !rememberWifi(instead)) || !storeKnown(next)) { server.send(500, "application/json", "{\"error\":\"could not remove the Wi-Fi details\"}"); return; }
+  if (strncmp((const char *)join_req.old.sta.ssid, gone, 32) == 0) join_req.had_old = false;   // nor is it one to go back to
+  server.send(200, "application/json", "{\"ok\":true}");
+  if (!in_hand) return;
+  delay(100);                                                              // let the reply out before the radio moves
+  tryWifi(none, false);
+  esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+  if (!known.count) { startPortal(); showPortalNotes(true); }
+  else if (!portal) startHunt(millis());
 }
 static void hWifiStatus() {
   static const char *names[] = {"idle", "joining", "joined", "failed"};
@@ -1240,7 +1423,6 @@ static void hOtaDone() {
 // One Config holds everything the settings page can change. It is saved as JSON in the device's key-value store (NVS),
 // under RadarMASH's own name, a few seconds after the last change so a dragged slider is one write, not fifty.
 static Config cfg;
-static Preferences prefs;
 static bool cfg_dirty = false;
 static uint32_t cfg_dirty_ms = 0;
 static uint32_t fps = 0;
@@ -1412,7 +1594,8 @@ static void hBench() {
 static void hStatus() {
   const esp_partition_t *b = esp_ota_get_boot_partition();
   char net[33] = "", net_esc[80];
-  bool wifi_saved = savedWifi(net);
+  bool wifi_saved = known.count > 0;
+  savedWifi(net);
   jsonEscape(net, net_esc, sizeof net_esc);
   Lock lock;
   String j = "{\"device\":true,\"version\":\"" FW_VERSION "\"";
@@ -1617,8 +1800,9 @@ void setup() {
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
   snprintf(ap_name, sizeof ap_name, "RadarMASH-%02X%02X", mac[4], mac[5]);
   WiFi.onEvent(onWifiLost, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  bool have_wifi = savedWifi(nullptr);
-  if (have_wifi) WiFi.begin();                                 // the network the device already knows
+  loadKnown();
+  bool have_wifi = known.count > 0;
+  if (have_wifi) { startHunt(millis()); huntTick(millis()); }  // the strongest of the networks the device already knows
 #ifdef WIFI_SSID
   else { WiFi.begin(WIFI_SSID, WIFI_PASS); have_wifi = true; }   // development build with details compiled in
 #endif
@@ -1632,7 +1816,7 @@ void setup() {
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
 
   uint32_t t0 = millis();
-  while (have_wifi && WiFi.status() != WL_CONNECTED && millis() - t0 < 25000) drawFrame(!live_mode);
+  while (have_wifi && WiFi.status() != WL_CONNECTED && (hunt.state != hunt.IDLE || millis() - t0 < 25000)) { huntTick(millis()); drawFrame(!live_mode); }
   boot_note[0] = 0;
   // No network: put up the setup hotspot rather than give up. An unconfirmed image still returns to the other firmware
   // on any reset, or after 30 minutes if nobody uses the hotspot.
@@ -1675,6 +1859,9 @@ void setup() {
   server.on("/api/wifi/scan", KEYED_UNLESS_SETUP(hWifiScan));
   server.on("/api/wifi/status", KEYED_UNLESS_SETUP(hWifiStatus));
   server.on("/api/wifi", HTTP_POST, KEYED_UNLESS_SETUP(hWifiJoin));
+  server.on("/api/wifi/saved", HTTP_GET, KEYED_UNLESS_SETUP(hWifiSaved));
+  server.on("/api/wifi/saved", HTTP_POST, KEYED_UNLESS_SETUP(hWifiSave));
+  server.on("/api/wifi/remove", HTTP_POST, KEYED_UNLESS_SETUP(hWifiRemove));
   server.on("/api/wifi/forget", HTTP_POST, KEYED_UNLESS_SETUP(hWifiForget));
   server.on("/api/wifi/portal", HTTP_POST, KEYED(hWifiPortal));
   server.on("/api/keep", HTTP_POST, KEYED(hKeep));
