@@ -138,9 +138,13 @@ static void panelCmd(uint8_t cmd, const uint8_t *data, size_t n) {
   if (n) spiOut(data, n);
 }
 
-static void panelInit() {
+// After power is put on (cold), the panel is held in reset for a while first, for its supply to settle, and given longer
+// after it. A restart leaves it powered and settled, so then the short reset is enough.
+static void panelInit(bool cold = false) {
   pinMode(PIN_DC, OUTPUT); digitalWrite(PIN_DC, HIGH);
-  pinMode(PIN_RST, OUTPUT); digitalWrite(PIN_RST, HIGH); delay(5);
+  pinMode(PIN_RST, OUTPUT);
+  if (cold) { digitalWrite(PIN_RST, LOW); delay(50); }
+  digitalWrite(PIN_RST, HIGH); delay(cold ? 50 : 5);
   digitalWrite(PIN_RST, LOW); delay(10); digitalWrite(PIN_RST, HIGH); delay(120);
   if (!panel) {
     spi_bus_config_t bus = {};
@@ -1792,6 +1796,12 @@ void setup() {
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
 
+  // The panel is started before the radio, whose start draws the most current of anything, more so after power is put on,
+  // when it calibrates from scratch. After power-on it is started again once the radio is going: a panel started while
+  // its supply was dipping showed only stripes until the next restart (#9).
+  const bool cold = esp_reset_reason() == ESP_RST_POWERON || esp_reset_reason() == ESP_RST_BROWNOUT;
+  panelInit(cold);
+
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("radarmash");
   uint8_t mac[6] = {0};
@@ -1805,7 +1815,7 @@ void setup() {
   else { WiFi.begin(WIFI_SSID, WIFI_PASS); have_wifi = true; }   // development build with details compiled in
 #endif
 
-  panelInit();
+  if (cold) { delay(300); panelInit(true); }                   // (before the sender task: nothing else is on the wire yet)
   free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS, sizeof(StripJob));
   for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
   xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
