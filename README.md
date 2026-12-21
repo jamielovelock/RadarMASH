@@ -201,6 +201,11 @@ collection you are entitled to use, put its address in **Airline logos** on the 
 airline's three-letter code goes, for example `https://example.org/logos/{icao}.png`. The radar fetches each logo the
 first time it is needed. Clear the box to turn them off.
 
+Some people use community collections, such as
+[Jxck-S/airline-logos](https://github.com/Jxck-S/airline-logos)
+(`https://raw.githubusercontent.com/Jxck-S/airline-logos/main/flightaware_logos/{icao}.png`). RadarMASH has nothing
+to do with them: whether you may use their images is yours to check.
+
 ## For developers
 
 | Folder | What it is |
