@@ -138,6 +138,14 @@ static void panelCmd(uint8_t cmd, const uint8_t *data, size_t n) {
   if (n) spiOut(data, n);
 }
 
+static void panelSettings() {                            // the panel's start-up commands, as the original firmware sends them
+  const uint8_t *p = PANEL_INIT;
+  for (uint16_t i = 0; i < PANEL_INIT_COUNT; i++) {
+    panelCmd(p[0], p + 3, p[2]);
+    if (p[1]) delay(p[1]);
+    p += 3 + p[2];
+  }
+}
 // After power is put on (cold), the panel is held in reset for a while first, for its supply to settle, and given longer
 // after it. A restart leaves it powered and settled, so then the short reset is enough.
 static void panelInit(bool cold = false) {
@@ -156,12 +164,7 @@ static void panelInit(bool cold = false) {
     if (panel_err == ESP_OK) panel_err = spi_bus_add_device(SPI2_HOST, &dev, &panel);
     if (panel_err == ESP_OK) panel_err = spi_device_acquire_bus(panel, portMAX_DELAY);   // the only device: keep the bus
   }
-  const uint8_t *p = PANEL_INIT;
-  for (uint16_t i = 0; i < PANEL_INIT_COUNT; i++) {
-    panelCmd(p[0], p + 3, p[2]);
-    if (p[1]) delay(p[1]);
-    p += 3 + p[2];
-  }
+  panelSettings();
 }
 
 // The window commands straight on the registers: through the driver each of the six took ~22 us. Only when nothing is
@@ -248,6 +251,10 @@ HOT static void pushBand(const uint16_t *band, int y0, uint32_t drawn) {
   perf_send_us += micros() - t;
 }
 
+// /panel asks the sender to start the panel again between frames, while it has the wire to itself: 1 sends the start-up
+// commands only, 2 resets the panel first. For finding out what a panel showing only stripes after power-on (#9) lacks.
+static volatile int panel_redo = 0;
+static volatile uint32_t panel_redone = 0;
 HOT static void senderTask(void *) {
   StripJob job;
   for (;;) {
@@ -259,6 +266,11 @@ HOT static void senderTask(void *) {
       for (auto &row : slice_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
       frames_sent = frames_sent + 1;
       send_all = false;                                    // the whole screen has now been sent at least once
+      if (panel_redo) {
+        if (panel_redo == 2) panelInit(); else panelSettings();
+        send_all = true;                                   // what the panel holds is anyone's guess: send it all again
+        panel_redo = 0; panel_redone = panel_redone + 1;
+      }
       // The loop feeds this task as fast as it can take it, so without a pause it might never stop running, the idle
       // task on this core would starve, and the watchdog would reset the device. Give way briefly, ten times a second:
       // doing so every frame cost several frames a second.
@@ -1729,6 +1741,15 @@ static void hKeep() {                                // "keep this firmware": th
 }
 // Self-test of certificate checking: connect to servers that deliberately present bad certificates (badssl.com exists
 // for this) and to one good one. With checking on, only the good one should connect.
+static void hPanel() {
+  touch();
+  const int how = server.arg("redo") == "2" ? 2 : 1;
+  const uint32_t before = panel_redone;
+  panel_redo = how;
+  for (uint32_t from = millis(); panel_redone == before && millis() - from < 3000; ) delay(10);
+  server.send(200, "application/json", String("{\"redo\":") + how + ",\"done\":" + (panel_redone != before ? "true" : "false") +
+                                         ",\"times\":" + String(panel_redone) + "}");
+}
 static void hTlsTest() {
   touch();
   link_wanted = true;                                // there is memory for one secure connection at a time
@@ -1891,6 +1912,7 @@ void setup() {
   server.on("/bench", KEYED(hBench));
   server.on("/psramtest", KEYED(hPsramTest));
   server.on("/tlstest", KEYED(hTlsTest));
+  server.on("/panel", KEYED(hPanel));
   server.on("/stay", KEYED(hStay));
   server.on("/stock", KEYED(hStock));
   server.on("/ota", HTTP_POST, hOtaDone, hOtaRaw);     // (the key is checked as the upload starts: see otaRaw)
