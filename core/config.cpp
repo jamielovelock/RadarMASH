@@ -44,6 +44,8 @@ size_t configToJson(const Config &c, char *out, size_t n, bool for_saving) {
   o.add("{\"v\":1,");
   for (int i = 0; i < TOGGLE_COUNT; i++) o.add("\"%s\":%s,", TOGGLES[i].name, c.set.*TOGGLES[i].field ? "true" : "false");
   o.add("\"map_style\":%d,\"map_brightness\":%d,\"max_aircraft\":%d,", (int)c.set.map_style, (int)c.set.map_brightness, (int)c.set.max_aircraft);
+  o.add("\"sweep_brightness\":%d,", (int)c.set.sweep_brightness);
+  o.add("\"grid_color\":\"#%06x\",\"grid_brightness\":%d,", (unsigned)(c.set.grid_color & 0xFFFFFF), (int)c.set.grid_brightness);
   o.add("\"map_detail\":%d,\"sweep_seconds\":%d,\"sweep_glow\":%d,", (int)c.set.map_detail, (int)c.set.sweep_seconds, (int)c.set.sweep_glow);
   o.add("\"home_set\":%s,\"home_lat\":%.5f,\"home_lon\":%.5f,", c.home_set ? "true" : "false", c.home_lat, c.home_lon);
   o.add("\"range_km\":%d,\"live\":%s,\"refresh_s\":%d,\"include_ground\":%s,\"brightness\":%d,", (int)lroundf(c.range_km), c.live ? "true" : "false",
@@ -88,6 +90,22 @@ static void getUrl(json::Span obj, const char *key, char *out, size_t n) {
   memcpy(out, buf, len + 1);
 }
 
+// A colour is six hex digits, with or without the # in front (which a web address cannot carry as it is).
+static void getColor(json::Span obj, const char *key, uint32_t &out) {
+  json::Span v;
+  char buf[16];
+  if (!json::member(obj, key, v) || !json::string(v, buf, sizeof buf)) return;
+  const char *s = buf[0] == '#' ? buf + 1 : buf;
+  if (strlen(s) != 6) return;
+  uint32_t c = 0;
+  for (; *s; s++) {
+    const int d = *s >= '0' && *s <= '9' ? *s - '0' : *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 : *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : -1;
+    if (d < 0) return;
+    c = c << 4 | (uint32_t)d;
+  }
+  out = c;
+}
+
 bool configFromJson(const char *text, size_t len, Config &c) {
   json::Span root = json::parse(text, len), v;
   if (!json::isObject(root)) return false;
@@ -95,9 +113,12 @@ bool configFromJson(const char *text, size_t len, Config &c) {
   for (int i = 0; i < TOGGLE_COUNT; i++) getBool(root, TOGGLES[i].name, c.set.*TOGGLES[i].field);
   if (getNum(root, "map_style", 0, (int)MapStyle::Count - 1, d)) c.set.map_style = (MapStyle)(int)d;
   if (getNum(root, "map_brightness", 0, 100, d)) c.set.map_brightness = (uint8_t)d;
+  getColor(root, "grid_color", c.set.grid_color);
+  if (getNum(root, "grid_brightness", 0, 100, d)) c.set.grid_brightness = (uint8_t)d;
   if (getNum(root, "max_aircraft", 1, MAX_AIRCRAFT, d)) c.set.max_aircraft = (uint8_t)d;
   if (getNum(root, "map_detail", 0, 1, d)) c.set.map_detail = (uint8_t)d;
   if (getNum(root, "sweep_seconds", 2, 30, d)) c.set.sweep_seconds = (uint8_t)d;
+  if (getNum(root, "sweep_brightness", 0, 100, d)) c.set.sweep_brightness = (uint8_t)d;
   if (getNum(root, "sweep_glow", 0, 100, d)) c.set.sweep_glow = (uint8_t)d;
 
   // Home is only taken as a pair, and only if both halves are real coordinates (no clamping: a wrong place is worse

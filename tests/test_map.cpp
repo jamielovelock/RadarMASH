@@ -146,6 +146,28 @@ TEST(dark_style_inverts_a_light_map) {
   CHECK(as_is->px[c] == 0xFFFF);
 }
 
+TEST(grid_style_takes_the_grids_colour_when_drawn) {
+  FakeTiles black; black.use_flat = true; black.flat = 0;              // a dark road, which the dark styles make bright
+  auto m = compose(black, 40, MapStyle::Grid);
+  CHECK(m->grey && !compose(black, 40, MapStyle::Dark)->grey);
+  std::unique_ptr<Radar> r(new Radar());
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  r->set.sweep = false; r->set.map_brightness = 100; r->map = m.get(); r->cache = cache.get();
+  const uint32_t version = m->version;
+  const int at = 150 * SCREEN_W + 150;                                 // clear of the rings and axes
+  auto shown = [&](uint32_t color) {
+    std::vector<uint16_t> px(SCREEN_W * SCREEN_H);
+    r->set.grid_color = color;
+    r->prepare();
+    Canvas c(px.data(), 0, SCREEN_H); r->draw(c);
+    return px[at];
+  };
+  CHECK(shown(0xFF0000) == rgb(255, 0, 0) && shown(0x0000FF) == rgb(0, 0, 255) && shown(0xFFFFFF) == rgb(255, 255, 255));
+  r->set.grid_brightness = 0;                                          // the map has its own brightness
+  CHECK(shown(0xFF0000) == rgb(255, 0, 0));
+  CHECK(m->version == version);                                        // and none of it needed the map making again
+}
+
 TEST(map_works_anywhere_on_earth) {
   const double spots[][2] = {{0, 0}, {64.1, -21.9}, {-33.9, 151.2}, {35.6, 179.99}, {-17.5, -179.99}, {84.9, 10}, {-84.9, 10}, {89.5, 0}};
   for (auto &s : spots)
