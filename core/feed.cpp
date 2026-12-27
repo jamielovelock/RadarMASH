@@ -222,4 +222,15 @@ int feedRadiusNm(float range_km) {
   return nm < 1 ? 1 : nm > 250 ? 250 : nm;                              // the services cap the radius at 250
 }
 
+uint32_t feedGapMs(uint32_t now_ms, uint32_t last_ms) {
+  const uint32_t since = now_ms - last_ms;
+  return !last_ms || since >= FEED_GAP_MS ? 0 : FEED_GAP_MS - since;
+}
+
+uint32_t feedRestMs(uint32_t every_ms, uint32_t took_ms, int refusals_in_a_row, uint32_t random) {
+  const uint32_t rest = took_ms < every_ms ? every_ms - took_ms : 200, vary = random % 2000;
+  if (refusals_in_a_row == 1 && 1500 + vary < rest) return 1500 + vary;
+  return refusals_in_a_row > 1 ? rest + vary : rest;
+}
+
 }  // namespace rm

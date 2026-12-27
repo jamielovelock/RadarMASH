@@ -383,3 +383,24 @@ TEST(live_aircraft_glide_between_updates) {
   r->tick(720000);
   CHECK_NEAR(r->ac[0].lon, -1, 1e-9);
 }
+
+TEST(aircraft_services_are_not_asked_too_often) {
+  CHECK(feedGapMs(5000, 0) == 0);                                       // nothing asked yet
+  CHECK(feedGapMs(5000, 5000) == FEED_GAP_MS && feedGapMs(5400, 5000) == FEED_GAP_MS - 400);
+  CHECK(feedGapMs(5000 + FEED_GAP_MS, 5000) == 0 && feedGapMs(90000, 5000) == 0);
+  CHECK(feedGapMs(100, 0xFFFFFF9Cu) == FEED_GAP_MS - 200);              // the clock going round, after 49 days
+}
+
+TEST(a_refused_request_is_tried_again_soon_but_only_once) {
+  CHECK(feedRestMs(10000, 700, 0, 12345) == 9300);                      // all well: the usual rest
+  CHECK(feedRestMs(10000, 12000, 0, 0) == 200);
+  uint32_t least = 99999, most = 0;
+  for (uint32_t random = 0; random < 5000; random += 7) {
+    const uint32_t rest = feedRestMs(10000, 700, 1, random);
+    if (rest < least) least = rest;
+    if (rest > most) most = rest;
+  }
+  CHECK(least >= FEED_GAP_MS && most < 4000 && most - least > 1500);    // varied, so two radars do not stay in step
+  CHECK(feedRestMs(10000, 700, 2, 0) == 9300 && feedRestMs(10000, 700, 3, 1999) == 11299);   // refused again: no hurry, still varied
+  CHECK(feedRestMs(2000, 700, 1, 1999) == 1300);                        // never later than it would have been
+}
