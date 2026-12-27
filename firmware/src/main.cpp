@@ -398,6 +398,7 @@ static int links_opened = 0, links_reused = 0;
 // The last request that failed: its HTTP code (429 is the site saying "too many requests"; below 1, no answer; -200, an
 // empty answer) and when. Shown in /api/status, because "the feed had an error" does not say whose fault it was.
 static int fail_code = 0; static uint32_t fail_ms = 0;
+static int last_code = 0;                           // and the code of the last request of all
 
 static void closeLink() {
   if (kept_link) { kept_link->tls.stop(); delete kept_link; kept_link = nullptr; }
@@ -436,7 +437,7 @@ static void doneLink(bool all_read) {
 }
 
 static bool httpsGet(const String &url, String &body) {
-  int code = getLink(url);
+  int code = last_code = getLink(url);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
   if (ok) body = kept_link->http.getString();
   if (!ok || !body.length()) { fail_code = code == 200 ? -200 : code; fail_ms = millis() | 1; }
@@ -445,6 +446,16 @@ static bool httpsGet(const String &url, String &body) {
   return ok;
 }
 
+// A request to one of the aircraft services, which must not be asked too often: waits first if the last was only just now.
+static bool aircraftGet(const String &url, String &body) {
+  static uint32_t last_ms = 0;
+  if (uint32_t wait = feedGapMs(millis(), last_ms)) vTaskDelay(pdMS_TO_TICKS(wait) + 1);
+  bool ok = httpsGet(url, body);
+  last_ms = millis() | 1;
+  return ok;
+}
+
+static int feed_refusals = 0;                       // positions refused in a row, for asking too often
 static void pollFeed() {
   double lat, lon; int nm, limit;
   { Lock lock; lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm()); limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); }
@@ -452,7 +463,8 @@ static void pollFeed() {
   { Lock lock; url = url_before = feed_url; }
   url.replace("{lat}", String(lat, 4)); url.replace("{lon}", String(lon, 4)); url.replace("{nm}", String(nm));
   String body;
-  int n = httpsGet(url, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, include_ground, fresh, limit) : -1;
+  int n = aircraftGet(url, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, include_ground, fresh, limit) : -1;
+  feed_refusals = last_code == 429 ? feed_refusals + 1 : 0;
   body = String();
   Lock lock;
   if (radar.home_lat != lat || radar.home_lon != lon) return;   // the scope moved while this was being fetched: wrong sky
@@ -598,8 +610,8 @@ static void watchWorld() {
     for (int i = 0; i < WATCH_LIST; i++) new (&watch_list[i]) Aircraft();
   }
   String body;
-  int n = httpsGet(WATCH_ADSB_FI, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1;
-  if (n < 0) { body = String(); n = httpsGet(WATCH_ADSB_LOL, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1; }
+  int n = aircraftGet(WATCH_ADSB_FI, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1;
+  if (n < 0) { body = String(); n = aircraftGet(WATCH_ADSB_LOL, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1; }
   body = String();
   if (n < 0) return;                                 // no answer is not the same as all clear
   for (int i = 1; i < n; i++)                        // the nearest to home is the one offered
@@ -954,7 +966,7 @@ static void feedTask(void *) {
     if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
-    uint32_t rest = took < every ? every - took : 200;
+    uint32_t rest = feedRestMs(every, took, live_mode ? feed_refusals : 0, esp_random());
     for (uint32_t from = millis(); millis() - from < rest && !link_wanted; ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
   }
 }

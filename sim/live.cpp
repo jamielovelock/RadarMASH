@@ -43,6 +43,16 @@ bool httpGet(const std::string &url, const std::string &ua, std::string &body, b
   return ok;
 }
 
+// A request to one of the aircraft services: waits first if the last was only just now, as the device does.
+static bool aircraftGet(const std::string &url, const std::string &ua, std::string &body, bool verify) {
+  static uint32_t last_ms = 0;                   // only the feed thread comes here
+  auto now = [] { return (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  std::this_thread::sleep_for(std::chrono::milliseconds(feedGapMs(now(), last_ms)));
+  bool ok = httpGet(url, ua, body, verify);
+  last_ms = now() | 1;
+  return ok;
+}
+
 void Live::start(Radar *radar, std::mutex *mu, uint32_t (*clock_ms)()) {
   radar_ = radar; mu_ = mu; clock_ = clock_ms;
   std::thread([this] { run(); }).detach();
@@ -80,7 +90,7 @@ void Live::poll() {
     replaceAll(url, "{nm}", std::to_string(feedRadiusNm(radar_->feedRangeKm())));
   }
   std::string body;
-  bool got = httpGet(url, ua, body, verify);
+  bool got = aircraftGet(url, ua, body, verify);
   std::vector<Aircraft> fresh(MAX_AIRCRAFT);
   int n = got ? parseAircraft(body.data(), body.size(), lat, lon, ground, fresh.data(), limit) : -1;
 
@@ -117,8 +127,8 @@ void Live::watchWorld() {
   watched_at_ = now;
   std::string body;
   std::vector<Aircraft> list(16);
-  int n = httpGet(WATCH_ADSB_FI, ua, body, verify) ? parseAircraft(body.data(), body.size(), lat, lon, false, list.data(), 16) : -1;
-  if (n < 0) n = httpGet(WATCH_ADSB_LOL, ua, body, verify) ? parseAircraft(body.data(), body.size(), lat, lon, false, list.data(), 16) : -1;
+  int n = aircraftGet(WATCH_ADSB_FI, ua, body, verify) ? parseAircraft(body.data(), body.size(), lat, lon, false, list.data(), 16) : -1;
+  if (n < 0) n = aircraftGet(WATCH_ADSB_LOL, ua, body, verify) ? parseAircraft(body.data(), body.size(), lat, lon, false, list.data(), 16) : -1;
   if (n < 0) return;                             // no answer is not the same as all clear
   // nearest home first, so the one offered is the closest
   for (int i = 1; i < n; i++)

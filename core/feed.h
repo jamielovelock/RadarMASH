@@ -51,6 +51,16 @@ bool parseHexdbAirport(const char *text, size_t len, char iata[5], double &lat, 
 // True if a callsign is safe and sensible to look up (letters and digits only), so feed data never ends up in a URL raw.
 bool lookupableCallsign(const char *callsign);
 
+// The aircraft services take one request a second from each address on the internet, and refuse (HTTP 429) any that comes
+// sooner. The emergency watch and the positions ask the same service, so there has to be a gap between them.
+constexpr uint32_t FEED_GAP_MS = 1100;
+// How much longer to wait before the next request, if the last one ended at last_ms (0: there has not been one).
+uint32_t feedGapMs(uint32_t now_ms, uint32_t last_ms);
+// How long to rest after a round that took `took_ms`, to ask every `every_ms`. After a refusal the
+// time is varied by `random`, as two radars in one house share an address and would otherwise stay in step and in each
+// other's way. The first refusal is tried again soon; more than one in a row, no sooner than usual.
+uint32_t feedRestMs(uint32_t every_ms, uint32_t took_ms, int refusals_in_a_row, uint32_t random);
+
 // Nautical-mile radius to ask the feed for, so the whole scope is covered.
 int feedRadiusNm(float range_km);
 
