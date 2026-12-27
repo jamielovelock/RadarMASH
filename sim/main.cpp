@@ -5,7 +5,7 @@
 // page the device serves. No dependencies beyond a C++ compiler (and curl, for the map and live aircraft):
 //   radarmash-sim                       serve the screen and settings at http://localhost:8360
 //   radarmash-sim --live --home LAT,LON start with real aircraft around that position
-//   radarmash-sim --shot out.bmp [--t ms] [--select n] [--range km] [--map] [--style 0-2]   write one frame and exit
+//   radarmash-sim --shot out.bmp [--t ms] [--select n] [--range km] [--map] [--style 0-3]   write one frame and exit
 // Settings are kept in ~/.config/radarmash/simulator.json, map tiles in ~/.cache/radarmash. Still frames ignore the
 // saved settings and stay offline unless --map, so they always come out the same.
 #include "../core/alert.h"
@@ -456,7 +456,7 @@ int main(int argc, char **argv) {
     else if (a == "--clock" && i + 1 < argc) { int hh, mm; if (sscanf(argv[++i], "%d:%d", &hh, &mm) == 2) shot_clock = (hh % 24) * 60 + mm % 60; }
     else if (a == "--home" && i + 1 < argc) have_home = sscanf(argv[++i], "%lf,%lf", &home_lat, &home_lon) == 2;
     else {
-      fprintf(stderr, "usage: %s [--port n] [--live --home lat,lon] [--no-map]\n       %s --shot out.bmp [--t ms] [--select n] [--range km] [--map] [--style 0-2] [--font id] [--on switch]\n", argv[0], argv[0]);
+      fprintf(stderr, "usage: %s [--port n] [--live --home lat,lon] [--no-map]\n       %s --shot out.bmp [--t ms] [--select n] [--range km] [--map] [--style 0-3] [--font id] [--on switch]\n", argv[0], argv[0]);
       return 2;
     }
   }

@@ -96,7 +96,8 @@ Named for Radar O'Reilly, who always heard the choppers first.
 
 **A map of where you are**
 - An underlay from standard web map tiles. OpenStreetMap works out of the box with no account or key.
-- Dark and green styles made on the device from an ordinary light map, plus brightness and a sharper-detail option.
+- Dark and green styles made on the device from an ordinary light map, or one that matches the grid's colour, plus
+  brightness and a sharper-detail option.
 - Use any tile provider you like by pasting in its address.
 
 **Yours to set up**
@@ -266,8 +267,9 @@ in one request, and the reply says what is showing:
 | `brightness` | `1` to `100` | Backlight |
 | `select` | a callsign | Highlight that aircraft |
 | `alert` | `look` `home` `test` | Go to the emergency on offer, come back, or try a pretend one |
-| any switch | `on` `off` `toggle` | `sweep` `rings` `labels` `altitude` `trails` `fade` `shapes` `auto_cycle` `tag` `card` `map` `declutter` `logos` `clock` `alerts` `visitors` `auto_range` `type_names` `metric` and the rest: the names are the ones in `/api/settings` |
-| a few numbers | | `map_style` `map_brightness` `max_aircraft` `sweep_seconds` `sweep_glow` `refresh_s` `night` `night_brightness` `units` `page_cycle_s` `overhead_km` |
+| `grid_color` | six hex digits, such as `1aff73` | Colour of the rings, cross lines and sweep (that one is the usual green) |
+| any switch | `on` `off` `toggle` | `sweep` `rings` `labels` `altitude` `trails` `fade` `shapes` `auto_cycle` `tag` `card` `map` `declutter` `logos` `clock` `clock_back` `alerts` `visitors` `auto_range` `type_names` `metric` and the rest: the names are the ones in `/api/settings` |
+| a few numbers | | `map_style` `map_brightness` `grid_brightness` `max_aircraft` `sweep_seconds` `sweep_glow` `sweep_brightness` `refresh_s` `night` `night_brightness` `units` `page_cycle_s` `overhead_km` |
 
 It deliberately cannot change where the radar is, where its data comes from, or the key: those stay on the settings page.
 

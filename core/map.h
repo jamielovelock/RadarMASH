@@ -26,7 +26,8 @@ int zoomForRange(double lat, float range_km, int detail = 0);
 enum class MapStyle : uint8_t {
   AsIs,       // use the tile's own colours (for sources that are already dark)
   Dark,       // grey, inverted: turns an ordinary light map into a dark one
-  Green,      // as Dark, tinted to match the scope
+  Green,      // as Dark, tinted the scope's usual green
+  Grid,       // as Dark, in whatever colour the grid is: kept grey, and coloured when it is drawn
   Count
 };
 
@@ -39,6 +40,7 @@ struct TileSource {
 struct MapImage {
   uint16_t px[SCREEN_W * SCREEN_H];
   bool ready = false;       // holds a picture worth drawing
+  bool grey = false;        // made for MapStyle::Grid: still to be given the grid's colour
   int zoom = 0;
   int missing = 0;          // tiles the source could not supply last time
   uint32_t version = 0;     // goes up each time the picture is rebuilt

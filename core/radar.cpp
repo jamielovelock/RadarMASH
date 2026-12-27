@@ -18,6 +18,8 @@ namespace rm {
 static const float PI_F = 3.14159265f;
 static float TRAIL_DEG = 100.0f;                    // set from sweep_glow by trailTable()
 static float sweep_glow = 1.0f;                     // set from Settings::sweep_glow by prepare()
+static uint32_t sweep_color = GRID_GREEN;           // and from Settings::grid_color
+static uint8_t sweep_bright = 100;                  // and from Settings::sweep_brightness, percent
 static const uint32_t CYCLE_MS = 5000;
 
 static const Color COL_RING = rgb(0, 120, 60), COL_TEXT_DIM = rgb(0, 150, 80), COL_SWEEP = rgb(140, 255, 190);
@@ -44,7 +46,7 @@ const Toggle TOGGLES[] = {
   {"tag_level", "Tag: level", &Settings::tag_level}, {"tag_speed", "Tag: speed", &Settings::tag_speed},
   {"metric", "Metres and km/h", &Settings::metric},
   {"card", "Large card", &Settings::card}, {"map", "Map", &Settings::map}, {"declutter", "Avoid overlapping labels", &Settings::declutter},
-  {"logos", "Airline logos", &Settings::logos}, {"clock", "Clock", &Settings::clock}, {"alerts", "Emergency alerts", &Settings::alerts},
+  {"logos", "Airline logos", &Settings::logos}, {"clock", "Clock", &Settings::clock}, {"clock_back", "Clock background", &Settings::clock_back}, {"alerts", "Emergency alerts", &Settings::alerts},
   {"visitors", "Unusual visitor notice", &Settings::visitors}, {"visitor_heli", "Notice helicopters too", &Settings::visitor_heli},
   {"auto_range", "Range follows nearest", &Settings::auto_range}, {"page_weather", "Weather page", &Settings::page_weather},
   {"page_board", "Airport board page", &Settings::page_board}, {"page_log", "Overhead log page", &Settings::page_log},
@@ -194,12 +196,33 @@ void Radar::longPress() {
   selected = -1;
 }
 
+// The grid's colour as a share of each of red, green and blue.
+struct Tint { float r, g, b; };
+static Tint gridTint(const Settings &set) {
+  if (set.grid_color == GRID_GREEN) return {0.10f, 1.0f, 0.45f};    // exactly, where 8-bit colours would only come close
+  return {(set.grid_color >> 16 & 255) / 255.0f, (set.grid_color >> 8 & 255) / 255.0f, (set.grid_color & 255) / 255.0f};
+}
+static Color markingColor(const Settings &set) {                   // the N and the range at the top of the scope
+  if (set.grid_color == GRID_GREEN) return COL_TEXT_DIM;
+  const Tint t = gridTint(set);
+  return rgb((int)(t.r * 150), (int)(t.g * 150), (int)(t.b * 150));
+}
+static int sweepPercent(const Settings &set) { return set.sweep_brightness > 100 ? 100 : set.sweep_brightness; }
+static Color sweepColor(const Settings &set) {                     // the sweep's leading edge: the grid's colour, half way to white
+  if (set.grid_color == GRID_GREEN) return COL_SWEEP;
+  const int r = set.grid_color >> 16 & 255, g = set.grid_color >> 8 & 255, b = set.grid_color & 255;
+  return rgb((r + 255) / 2, (g + 255) / 2, (b + 255) / 2);
+}
+
 // Background: rings, axes and the sweep trail, computed per pixel so the rings and the trail are smooth.
 // This runs for every pixel of every frame, and the device has no fast square root or division, so it only does the
 // expensive sums where they are needed: the square root near a ring, the angle on the half of the scope behind the sweep.
 static void drawScope(Canvas &c, const Settings &set, float sweep_deg, const MapImage *map) {
   if (c.record) { c.record->all = true; return; }                  // no attempt to tell what changed: draw it all
   const int bright = set.map_brightness > 100 ? 100 : set.map_brightness;
+  const Tint tint = gridTint(set);
+  const float sweep_peak = 120.0f * (sweepPercent(set) / 100.0f);
+  const float dim = (set.grid_brightness > 100 ? 100 : set.grid_brightness) / 100.0f;
   const float outer2 = (RADAR_RADIUS + 1.0f) * (RADAR_RADIUS + 1.0f);
   float ring_r[3], ring_lo2[3], ring_hi2[3];
   int rings = 0;
@@ -223,20 +246,25 @@ static void drawScope(Canvas &c, const Settings &set, float sweep_deg, const Map
       for (int k = 0; k < rings; k++)
         if (r2 > ring_lo2[k] && r2 < ring_hi2[k]) g += (1.0f - fabsf(sqrtf(r2) - ring_r[k])) * 110.0f;
       if (set.rings && (fabsf(dx) < 0.6f || fabsf(dy) < 0.6f)) g += 35.0f;
+      float s = 0;                                                 // the sweep's glow: the grid's colour, but not its brightness
       if (set.sweep && r2 > 4.0f) {
         float cross = sy * dx - sx * dy;                           // positive on the side the sweep has just left
         if (cross > 0) {
           float behind = fastAtan2(cross, dx * sx + dy * sy) * to_deg;   // degrees since the sweep passed this pixel
-          if (behind < TRAIL_DEG) { float t = 1.0f - behind / TRAIL_DEG; g += t * t * 120.0f; }
+          if (behind < TRAIL_DEG) { float t = 1.0f - behind / TRAIL_DEG; s = t * t * sweep_peak; }
         }
       }
-      if (g > 255.0f) g = 255.0f;
-      int r8 = (int)(g * 0.10f), g8 = (int)g, b8 = (int)(g * 0.45f);
+      if (g + s > 255.0f) s = 255.0f - g;
+      g *= dim;
+      int r8 = (int)(g * tint.r + s * tint.r), g8 = (int)(g * tint.g + s * tint.g), b8 = (int)(g * tint.b + s * tint.b);
       if (map_row) {                                               // scope glow is added on top of the dimmed map
         uint16_t m = map_row[x];
-        r8 += ((m >> 11) << 3) * bright / 100; g8 += (((m >> 5) & 63) << 2) * bright / 100; b8 += ((m & 31) << 3) * bright / 100;
+        int mr = (m >> 11) << 3, mg = ((m >> 5) & 63) << 2, mb = (m & 31) << 3;
+        if (map->grey) { const int v = mg; mr = (int)(v * tint.r); mg = (int)(v * tint.g); mb = (int)(v * tint.b); }
+        r8 += mr * bright / 100; g8 += mg * bright / 100; b8 += mb * bright / 100;
       }
       row[x] = rgb(r8 > 255 ? 255 : r8, g8 > 255 ? 255 : g8, b8 > 255 ? 255 : b8);
+      if (!row[x]) row[x] = 0x0020;                                // the least green there is: black means outside the glass (see trailed)
     }
   }
 }
@@ -245,6 +273,8 @@ static void drawScope(Canvas &c, const Settings &set, float sweep_deg, const Map
 static uint32_t scopeKey(const Radar &r, const MapImage *underlay) {
   uint32_t k = 0x9E3779B9u;
   k = k * 31 + (r.set.rings ? 1 : 2);
+  k = k * 31 + r.set.grid_color;
+  k = k * 31 + r.set.grid_brightness;
   k = k * 31 + (underlay ? 1000 + r.set.map_brightness : 7);
   k = k * 31 + (underlay ? underlay->version : 0);
   k = k * 31 + (uint32_t)(uintptr_t)underlay;
@@ -254,7 +284,9 @@ static uint32_t scopeKey(const Radar &r, const MapImage *underlay) {
 static const uint32_t *trailTable();
 void Radar::prepare() {
   sweep_glow = set.sweep_glow / 100.0f;
-  trailTable();                                                     // the trail length may have changed
+  sweep_color = set.grid_color;
+  sweep_bright = (uint8_t)sweepPercent(set);
+  trailTable();                                                     // the trail's length, colour or brightness may have changed
   if (!cache) return;
   if (!cache->bearings_done) {
     for (int y = 0; y < SCREEN_H; y++)
@@ -285,7 +317,9 @@ static float TRAIL_SHOWS_DEG = 83.0f;                      // a little over TRAI
 static const uint32_t *trailTable() {
   static uint32_t table[TRAIL_STEPS_MAX + 1];         // the last used adds nothing
   static float done_for = -1;
-  if (done_for != sweep_glow) {                       // its length: sweep_glow of the full one
+  static uint32_t done_color = 0;
+  static uint8_t done_bright = 0;
+  if (done_for != sweep_glow || done_color != sweep_color || done_bright != sweep_bright) {                       // its length: sweep_glow of the full one
     const float g = sweep_glow < 0 ? 0 : sweep_glow > 1 ? 1 : sweep_glow;
     TRAIL_DEG = 100.0f * g;
     TRAIL_STEPS = (int)lroundf(TRAIL_STEPS_MAX * g);
@@ -293,10 +327,12 @@ static const uint32_t *trailTable() {
     for (int i = 0; i <= TRAIL_STEPS_MAX; i++) table[i] = 0;
     for (int i = 0; i < TRAIL_STEPS; i++) {
       float t = 1.0f - i * 360.0f / 1024.0f / TRAIL_DEG;
-      uint32_t v = (uint8_t)(t * t * 120.0f);
-      table[i] = (v / 80) << 11 | (v / 4) << 21 | v * 9 / 160;        // the scope's green tint
+      uint32_t v = (uint8_t)(t * t * (120.0f * (sweep_bright / 100.0f)));
+      const uint32_t r = sweep_color >> 16 & 255, gr = sweep_color >> 8 & 255, b = sweep_color & 255;
+      if (sweep_color == GRID_GREEN) table[i] = (v / 80) << 11 | (v / 4) << 21 | v * 9 / 160;      // as gridTint() has it
+      else table[i] = (v * r / 2040) << 11 | (v * gr / 1020) << 21 | v * b / 2040;
     }
-    done_for = sweep_glow;
+    done_for = sweep_glow; done_color = sweep_color; done_bright = sweep_bright;
   }
   return table;
 }
@@ -333,7 +369,7 @@ static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float 
   trailTable();
   if (!sweep || !TRAIL_STEPS) return;
   const Wedge wedge(sweep_deg);
-  const uint32_t h = mixFloat(21, sweep_deg);
+  const uint32_t h = mixFloat(21 + sweep_bright * 256u, sweep_deg);
   for (int top = 0; top < SCREEN_H; top += CELL_H) {
     int lo = SCREEN_W, hi = -1, x0, x1;
     for (int y = top; y < top + CELL_H; y++)
@@ -807,7 +843,7 @@ static void drawClock(Canvas &c, const Radar &r) {
   char hm[32];                                                       // room for any int, however odd the clock
   snprintf(hm, sizeof hm, "%02d:%02d%s", r.clock_min / 60 % 24, r.clock_min % 60, r.clock_utc ? "Z" : "");
   const int w = Canvas::textWidth(hm, 2);
-  c.blendRect(180 - w / 2 - 4, CLOCK_Y, w + 8, lineHeight(2) + 4, COL_CARD, 200);   // a backing, so the axis does not run through the digits
+  if (r.set.clock_back) c.blendRect(180 - w / 2 - 4, CLOCK_Y, w + 8, lineHeight(2) + 4, COL_CARD, 200);   // a backing, so the axis does not run through the digits
   c.textCentred(180, CLOCK_Y + 2, hm, 2, COL_SWEEP);
 }
 
@@ -837,13 +873,13 @@ HOT void Radar::draw(Canvas &c) const {
 
   if (set.sweep) {
     float t = sweep_deg * PI_F / 180.0f;
-    c.line(CENTRE, CENTRE, CENTRE + sinf(t) * RADAR_RADIUS, CENTRE - cosf(t) * RADAR_RADIUS, COL_SWEEP);
+    c.line(CENTRE, CENTRE, CENTRE + sinf(t) * RADAR_RADIUS, CENTRE - cosf(t) * RADAR_RADIUS, sweepColor(set), 255 * sweepPercent(set) / 100);
   }
   char label[20];
   if (imperialUnits(set.units)) snprintf(label, sizeof label, "%d mi", distanceMiles(range_km));
   else snprintf(label, sizeof label, "%d km", (int)range_km);
-  c.text((int)CENTRE + 5, (int)(CENTRE - RADAR_RADIUS) + 6, label, 1, COL_TEXT_DIM);
-  c.text((int)CENTRE - 11, (int)(CENTRE - RADAR_RADIUS) + 6, "N", 1, COL_TEXT_DIM);
+  c.text((int)CENTRE + 5, (int)(CENTRE - RADAR_RADIUS) + 6, label, 1, markingColor(set));
+  c.text((int)CENTRE - 11, (int)(CENTRE - RADAR_RADIUS) + 6, "N", 1, markingColor(set));
 
   // A strip drawn to a plan comes after a first pass over the very same frame, which has worked all this out already.
   const bool worked_out = c.plan && cache;
@@ -860,7 +896,7 @@ HOT void Radar::draw(Canvas &c) const {
     const Blip &b = blip(i);
     if (b.shown) drawAircraft(c, *this, ac[i], b, false, tag, nullptr);
   }
-  c.disc(CENTRE, CENTRE, 2.5f, COL_SWEEP);
+  c.disc(CENTRE, CENTRE, 2.5f, sweepColor(set));
   drawClock(c, *this);
   if (selected >= 0 && selected < count) {
     const Blip &b = blip(selected);

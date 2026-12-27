@@ -76,8 +76,8 @@ static bool isNumber(const char *v) {
 // Settings a one-line request may change: what is on the screen, not where data comes from or where the radar is.
 static const char *const NUMBERS[] = {"brightness", "map_style", "map_brightness", "max_aircraft", "map_detail", "sweep_seconds", "sweep_glow", "refresh_s",
                                       "range_km", "night", "night_brightness", "night_start_min", "night_end_min", "units", "page_cycle_s",
-                                      "overhead_km", nullptr};
-static const char *const WORDS[] = {"font", "board_airport", nullptr};
+                                      "overhead_km", "grid_brightness", "sweep_brightness", nullptr};
+static const char *const WORDS[] = {"font", "board_airport", "grid_color", nullptr};
 
 Cmd command(const char *name, const char *value, Radar &r, Watch &w, uint32_t now, char *json, size_t n) {
   static const char *const ON[] = {"on", "true", "1", "yes", nullptr}, *const OFF[] = {"off", "false", "0", "no", nullptr};

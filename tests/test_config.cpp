@@ -100,9 +100,34 @@ TEST(config_sweep_speed_and_map_detail) {
   CHECK(configFromJson(text.data(), text.size(), d) && d.set.sweep_seconds == 12 && d.set.map_detail == 1);
   CHECK(load(c, "{\"sweep_seconds\":0,\"map_detail\":9}"));
   CHECK(c.set.sweep_seconds == 2 && c.set.map_detail == 1);     // clamped to what the radar can do
+  CHECK(c.set.sweep_brightness == 100 && c.set.clock_back);
+  CHECK(load(c, "{\"sweep_brightness\":35,\"clock_back\":false}") && c.set.sweep_brightness == 35 && !c.set.clock_back);
+  text = dump(c);
+  CHECK(configFromJson(text.data(), text.size(), d) && d.set.sweep_brightness == 35 && !d.set.clock_back);
+  CHECK(load(c, "{\"sweep_brightness\":101}") && c.set.sweep_brightness == 100);
   CHECK(c.set.sweep_glow == 100);
   CHECK(load(c, "{\"sweep_glow\":25}") && c.set.sweep_glow == 25);
   CHECK(load(c, "{\"sweep_glow\":400}") && c.set.sweep_glow == 100);
+}
+
+TEST(config_grid_color_and_brightness) {
+  Config c;
+  CHECK(c.set.grid_color == GRID_GREEN && c.set.grid_brightness == 100);
+  CHECK(dump(c).find("\"grid_color\":\"#1aff73\"") != std::string::npos);
+  CHECK(load(c, "{\"grid_color\":\"#3090FF\",\"grid_brightness\":40}"));
+  CHECK(c.set.grid_color == 0x3090FF && c.set.grid_brightness == 40);
+  Config d;
+  std::string text = dump(c);
+  CHECK(configFromJson(text.data(), text.size(), d) && d.set.grid_color == 0x3090FF && d.set.grid_brightness == 40);
+  CHECK(load(d, "{\"grid_color\":\"000a0b\"}") && d.set.grid_color == 0x000A0B);     // the # is optional, leading zeros are kept
+  CHECK(dump(d).find("\"grid_color\":\"#000a0b\"") != std::string::npos);
+  const char *bad[] = {"{\"grid_color\":\"red\"}", "{\"grid_color\":\"#12345\"}", "{\"grid_color\":\"#1234567\"}", "{\"grid_color\":\"#12345g\"}",
+                       "{\"grid_color\":\"\"}", "{\"grid_color\":\"#\"}", "{\"grid_color\":123456}", "{\"grid_color\":null}",
+                       "{\"grid_color\":\"1234567890123456789012345\"}"};
+  for (const char *t : bad) { CHECK(load(c, t)); CHECK(c.set.grid_color == 0x3090FF); }      // not a colour: left alone
+  CHECK(load(c, "{\"grid_brightness\":900}") && c.set.grid_brightness == 100);
+  CHECK(load(c, "{\"grid_brightness\":-1}") && c.set.grid_brightness == 0);
+  CHECK(load(c, "{\"map_style\":3}") && c.set.map_style == MapStyle::Grid);
 }
 
 TEST(config_certificate_checking_is_on_unless_turned_off) {

@@ -338,6 +338,9 @@ TEST(one_line_controls) {
   CHECK(command("brightness", "0x10", r, w, 10, j, sizeof j) == Cmd::Bad && command("brightness", "", r, w, 10, j, sizeof j) == Cmd::Bad);
   CHECK(command("font", "vt323", r, w, 10, j, sizeof j) == Cmd::Settings && strcmp(j, "{\"font\":\"vt323\"}") == 0);
   CHECK(command("font", "a\"b", r, w, 10, j, sizeof j) == Cmd::Bad);
+  CHECK(command("grid_color", "3090ff", r, w, 10, j, sizeof j) == Cmd::Settings && strcmp(j, "{\"grid_color\":\"3090ff\"}") == 0);
+  CHECK(command("sweep_brightness", "40", r, w, 10, j, sizeof j) == Cmd::Settings && command("clock_back", "off", r, w, 10, j, sizeof j) == Cmd::Settings);
+  CHECK(command("grid_brightness", "40", r, w, 10, j, sizeof j) == Cmd::Settings && strcmp(j, "{\"grid_brightness\":40}") == 0);
   r.count = 1; r.ac[0] = plane("aaa001", "ONE1", 51.02, -1.0);
   CHECK(command("select", "ONE1", r, w, 10, j, sizeof j) == Cmd::Done && r.selected == 0);
   CHECK(command("select", "NOBODY", r, w, 10, j, sizeof j) == Cmd::Bad);

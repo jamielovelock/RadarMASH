@@ -55,6 +55,8 @@ struct Aircraft {
   mutable int16_t label_x = 0, label_y = 0;
 };
 
+constexpr uint32_t GRID_GREEN = 0x1AFF73;   // the grid's usual colour, as 0xRRGGBB
+
 // Everything a user can switch on or off. The web settings page will read and write this.
 struct Settings {
   Units units = Units::MetricKmh;   // the weather page's units; here they decide km or miles (a copy of Config::units)
@@ -78,6 +80,7 @@ struct Settings {
   bool logos = true;          // airline logo in the tag box, when a logo source has been set
   bool map = true;            // map underlay, when one has been loaded
   bool clock = true;          // the time of day at the bottom of the scope, once the time is known
+  bool clock_back = true;     // a dark box behind the time, so the axis does not run through the digits
   bool alerts = true;         // watch the whole world for an aircraft in distress (squawking 7700) and offer to go and look
   bool visitors = true;       // a notice when a military aircraft, or a type on the user's list, comes into view
   bool visitor_heli = false;  // ... and for helicopters too
@@ -87,11 +90,14 @@ struct Settings {
   bool page_log = true;
   MapStyle map_style = MapStyle::Dark;
   uint8_t map_brightness = 55;                // percent
+  uint32_t grid_color = GRID_GREEN;           // rings, axes, the faint glow behind them, the markings at the top and the sweep: 0xRRGGBB
+  uint8_t grid_brightness = 100;              // percent; the markings and the sweep keep theirs
   uint8_t max_aircraft = 10;                  // show at most this many, nearest home first (up to MAX_AIRCRAFT)
   uint8_t font = 0;                           // index into FONTS
   uint8_t map_detail = 0;                     // extra map zoom levels: 0 normal, 1 sharper (smaller labels, more to download)
   uint8_t sweep_seconds = 4;                  // time for the sweep to go once round
-  uint8_t sweep_glow = 100;                   // length of the green behind the sweep, per cent of the full one (shorter is faster)
+  uint8_t sweep_brightness = 100;             // percent, of the sweep's line and its glow
+  uint8_t sweep_glow = 100;                   // length of the glow behind the sweep, per cent of the full one (shorter is faster)
 };
 
 // The on/off switches by name, for settings pages. The simulator and the device both serve these.

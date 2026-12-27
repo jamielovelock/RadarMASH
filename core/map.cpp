@@ -32,6 +32,7 @@ static inline Color restyle(Color c, MapStyle style) {
   int v = 255 - (r * 30 + g * 59 + b * 11) / 100;   // inverted brightness: pale land goes dark, dark lines go bright
   v = v * v / 255 + v / 3;                          // keep the background down and let roads and text stand out
   if (v > 255) v = 255;
+  if (style == MapStyle::Grid) return rgb(v, v, v);
   return style == MapStyle::Green ? rgb(v / 6, v, v / 2) : rgb(v * 3 / 4, v * 13 / 16, v);
 }
 
@@ -52,6 +53,7 @@ int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon,
 
   memset(out.px, 0, sizeof out.px);
   out.zoom = zoom;
+  out.grey = style == MapStyle::Grid;
   int missing = 0;
 
   int ty0 = (int)floor(gy[0] / TILE_SIZE), ty1 = (int)floor(gy[SCREEN_H - 1] / TILE_SIZE);

@@ -454,6 +454,101 @@ TEST(cached_scope_matches_the_slow_way) {
     }
 }
 
+TEST(grid_takes_its_colour_and_brightness) {
+  auto r = blankRadar();
+  r->set.sweep = false;
+  const int ring = 180 * SCREEN_W + (int)(CENTRE + RADAR_RADIUS), glow = 150 * SCREEN_W + 150;
+  const Pixels usual = renderWhole(*r);
+  CHECK((usual[ring] >> 5 & 63) > 2 * (usual[ring] >> 11));             // green, as ever
+  r->set.grid_color = 0xFF0000;
+  const Pixels red = renderWhole(*r);
+  CHECK((red[ring] >> 11) > 8 && (red[ring] & 0x07FF) == 0);
+  CHECK(red[glow] >> 11 && (red[glow] & 0x07FF) == 0);                  // the faint glow goes with it
+  r->set.grid_brightness = 50;
+  const Pixels half = renderWhole(*r);
+  CHECK_NEAR(half[ring] >> 11, (red[ring] >> 11) / 2.0, 1);
+  r->set.grid_brightness = 0;
+  const Pixels none = renderWhole(*r);
+  CHECK(none[ring] == 0x0020 && none[glow] == 0x0020);                  // as good as gone, but never the black of outside the glass
+  int markings = 0;
+  for (int y = 0; y < 30; y++) for (int x = 160; x < 230; x++) markings += none[y * SCREEN_W + x] >> 11 > 8;
+  CHECK(markings > 20);                                                 // the N and the range can still be read
+}
+
+TEST(sweep_takes_the_grids_colour_but_not_its_brightness) {
+  // The quick way of drawing takes black for outside the glass, so a grid too dim to show must not hide the sweep.
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  for (uint32_t color : {GRID_GREEN, 0xFF0000u, 0x0000FFu, 0x3090FFu, GRID_GREEN})                   // and back again
+    for (int brightness : {100, 30, 0}) {
+      auto r = blankRadar();
+      r->set.grid_color = color; r->set.grid_brightness = (uint8_t)brightness;
+      r->tick(2600);
+      const Pixels slow = renderWhole(*r);
+      r->cache = cache.get();
+      r->prepare();
+      const Pixels fast = renderWhole(*r);
+      CHECK(fast == renderInBands(*r, 40) && fast == renderInBands(*r, 7));
+      const float behind = (r->sweep_deg - 12) * 3.14159265f / 180;     // a little way back along the trail, off the rings
+      const int at = (int)(CENTRE - cosf(behind) * 90) * SCREEN_W + (int)(CENTRE + sinf(behind) * 90);
+      for (const Pixels *px : {&slow, &fast}) {
+        const int red = (*px)[at] >> 11, green = ((*px)[at] >> 5 & 63) / 2, blue = (*px)[at] & 31;
+        if (color == GRID_GREEN) CHECK(green > 9 && red < 3 && blue < green);
+        if (color == 0xFF0000) CHECK(red > 9 && green == 0 && blue == 0);
+        if (color == 0x0000FF) CHECK(blue > 9 && green == 0 && red == 0);
+        if (color == 0x3090FF) CHECK(blue > green && green > red && red > 0);
+      }
+      int worst = 0;
+      for (size_t i = 0; i < slow.size(); i++) {
+        const int x = (int)(i % SCREEN_W), y = (int)(i / SCREEN_W);
+        double off = fabs(fmod(atan2(x - CENTRE, -(y - CENTRE)) * 180 / 3.14159265358979 + 360, 360) - r->sweep_deg);
+        if (hypot(x - CENTRE, y - CENTRE) < 6 || (off > 180 ? 360 - off : off) < 1.5) continue;     // as in the test above
+        const int d[3] = {abs((slow[i] >> 11) - (fast[i] >> 11)), (abs((slow[i] >> 5 & 63) - (fast[i] >> 5 & 63)) + 1) / 2, abs((slow[i] & 31) - (fast[i] & 31))};
+        for (int v : d) if (v > worst) worst = v;
+      }
+      CHECK(worst <= 3);
+    }
+}
+
+TEST(sweep_brightness_dims_the_line_and_the_glow) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  for (bool cached : {false, true}) {
+    auto r = blankRadar();
+    if (cached) r->cache = cache.get();
+    r->tick(2600);
+    const float at = r->sweep_deg * 3.14159265f / 180, back = at - 0.2f;
+    auto green = [&](float a) {                                         // the brightest near a spot, as the line is thin
+      r->prepare();
+      const Pixels px = renderWhole(*r);
+      CHECK(px == renderInBands(*r, 7));
+      int best = 0;
+      for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+        const int g = px[((int)(CENTRE - cosf(a) * 90) + dy) * SCREEN_W + (int)(CENTRE + sinf(a) * 90) + dx] >> 5 & 63;
+        if (g > best) best = g;
+      }
+      return best;
+    };
+    const int line = green(at), glow = green(back);
+    r->set.sweep_brightness = 50;
+    const int half_line = green(at), half_glow = green(back);
+    CHECK(half_line < line * 3 / 4 && half_line > line / 3);
+    CHECK(half_glow < glow * 3 / 4 && half_glow > glow / 3);
+    r->set.sweep_brightness = 0;
+    CHECK(green(at) <= 3 && green(back) <= 3);                          // only the grid's own faint glow is left
+  }
+}
+
+TEST(clock_background_can_be_turned_off) {
+  auto r = blankRadar();
+  r->set.sweep = false;
+  const Pixels none = renderWhole(*r);
+  r->clock_min = 754;
+  auto changed = [&]() { const Pixels px = renderWhole(*r); int n = 0; for (size_t i = 0; i < px.size(); i++) n += px[i] != none[i]; return n; };
+  const int boxed = changed();
+  r->set.clock_back = false;
+  const int bare = changed();
+  CHECK(bare > 50 && bare < boxed / 2);                                 // the digits, and nothing else
+}
+
 TEST(cache_is_rebuilt_when_the_background_changes) {
   auto r = blankRadar();
   std::unique_ptr<ScopeCache> cache(new ScopeCache());
@@ -472,6 +567,10 @@ TEST(cache_is_rebuilt_when_the_background_changes) {
   CHECK(cache->key != before);
   CHECK(renderWhole(*r) != with_rings);
   r->prepare();                                       // nothing changed: key stays
+  r->set.grid_brightness = 60; r->prepare();
+  CHECK(cache->key != before); before = cache->key;
+  r->set.grid_color = 0x3090FF; r->prepare();
+  CHECK(cache->key != before);
   uint32_t same = cache->key;
   r->set.sweep = false; r->set.labels = false;        // things that are not part of the background do not rebuild it
   r->prepare();
