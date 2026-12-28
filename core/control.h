@@ -28,7 +28,7 @@ private:
 };
 
 void setPage(Radar &r, Page p, uint32_t now_ms);
-// Do what a press means. Reset is left to the caller (it concerns the saved settings).
+// Do what a press means. With the screen off, any press only turns it back on. Reset is left to the caller (it concerns the saved settings).
 void doPress(Press p, Radar &r, Watch &w, uint32_t now_ms);
 // Once a frame: moves to the next page every `cycle_s` seconds, if that is wanted (0: stay put).
 void pageTick(Radar &r, const Watch &w, int cycle_s, uint32_t now_ms);

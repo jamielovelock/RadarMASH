@@ -264,6 +264,7 @@ in one request, and the reply says what is showing:
 | `press` | `short` `double` `long` | The same as the button |
 | `range` | `10` `20` `40` `80` `160` `next` | Set the range |
 | `brightness` | `1` to `100` | Backlight |
+| `screen` | `on` `off` `toggle` | Turn the screen off or on. Everything else carries on, and a press of the button also turns it back on. A restart always starts with it on |
 | `select` | a callsign | Highlight that aircraft |
 | `alert` | `look` `home` `test` | Go to the emergency on offer, come back, or try a pretend one |
 | any switch | `on` `off` `toggle` | `sweep` `rings` `labels` `altitude` `trails` `fade` `shapes` `auto_cycle` `tag` `card` `map` `declutter` `logos` `clock` `alerts` `visitors` `auto_range` `type_names` `metric` and the rest: the names are the ones in `/api/settings` |
