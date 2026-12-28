@@ -31,6 +31,7 @@ void setPage(Radar &r, Page p, uint32_t now) {
 }
 
 void doPress(Press p, Radar &r, Watch &w, uint32_t now) {
+  if (r.screen_off && p != Press::None && p != Press::Reset) { r.screen_off = false; return; }
   switch (p) {
     case Press::Short:
       if (w.press(r, now)) setPage(r, Page::Radar, now);              // going to look at an emergency, or coming home
@@ -87,6 +88,11 @@ Cmd command(const char *name, const char *value, Radar &r, Watch &w, uint32_t no
     if (strcmp(value, "next") == 0) p = nextPage(r.set, (Page)r.page);
     else if (!pageByName(value, p)) return Cmd::Bad;
     setPage(r, p, now);
+    return Cmd::Done;
+  }
+  if (strcmp(name, "screen") == 0) {
+    if (word(value, ON)) r.screen_off = false; else if (word(value, OFF)) r.screen_off = true;
+    else if (strcmp(value, "toggle") == 0) r.screen_off = !r.screen_off; else return Cmd::Bad;
     return Cmd::Done;
   }
   if (strcmp(name, "press") == 0) {

@@ -352,6 +352,44 @@ TEST(one_line_controls) {
   CHECK(configFromJson(j, strlen(j), c) && c.night == 2);
 }
 
+TEST(screen_off_is_black_until_told_or_pressed) {
+  Radar &r = *freshRadar();
+  Watch w;
+  char j[96];
+  r.count = 1; r.ac[0] = plane("aaa001", "ONE1", 51.02, -1.0);
+  CHECK(sameInStrips(r) && litPixels(r) > 0);
+  CHECK(command("screen", "off", r, w, 10, j, sizeof j) == Cmd::Done && r.screen_off);
+  CHECK(litPixels(r) == 0 && sameInStrips(r));                  // black, also when only what changed is drawn
+  CHECK(sameInStrips(r));
+  CHECK(command("screen", "off", r, w, 10, j, sizeof j) == Cmd::Done && r.screen_off);   // asking twice does no harm
+  static PageData pages;
+  r.pages = &pages;
+  CHECK(command("page", "weather", r, w, 10, j, sizeof j) == Cmd::Done && r.screen_off);  // another page, still off
+  CHECK(litPixels(r) == 0);
+  CHECK(command("page", "radar", r, w, 10, j, sizeof j) == Cmd::Done && r.screen_off);
+  Aircraft far = plane("e00001", "MAYDAY1", 10, 10);
+  w.found(&far, 1);
+  w.tick(r, 20, true);
+  CHECK(litPixels(r) == 0);                                     // an emergency does not light it either
+  CHECK(command("screen", "on", r, w, 30, j, sizeof j) == Cmd::Done && !r.screen_off);
+  CHECK(litPixels(r) > 0 && sameInStrips(r));
+  CHECK(command("screen", "toggle", r, w, 40, j, sizeof j) == Cmd::Done && r.screen_off);
+  CHECK(command("screen", "dim", r, w, 40, j, sizeof j) == Cmd::Bad && r.screen_off);
+
+  // a press turns it on and does nothing else: not the emergency, the page or the range
+  const float range = r.range_km;
+  const Press presses[] = {Press::Short, Press::Double, Press::Long};
+  for (Press p : presses) {
+    r.screen_off = true;
+    doPress(p, r, w, 50);
+    CHECK(!r.screen_off && !w.away && r.page == 0 && r.range_km == range && r.selected == -1);
+  }
+  r.screen_off = true;
+  doPress(Press::None, r, w, 60);
+  CHECK(r.screen_off);
+  r.pages = nullptr;
+}
+
 TEST(alert_controls_look_and_come_home) {
   Radar &r = *freshRadar();
   Watch w;

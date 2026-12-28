@@ -75,7 +75,7 @@ static esp_err_t arm_err = -1;
 static uint32_t last_activity_ms = 0;
 static void touch();                                // marks deliberate use of the device (defined with the web handlers)
 static uint32_t frame_ms = 0, frames = 0;
-static int brightness = 1023;
+static int brightness = 1023;                       // what the backlight was last set to; only setBacklight changes it
 static char boot_note[40] = "", note2[34] = "", note3[34] = "";   // up to three lines of message over the radar
 static bool live_mode = false;
 static Watch watch;                                 // the worldwide emergency watch (see alert.h); guarded by the radar lock
@@ -288,7 +288,7 @@ static void setBacklight(int v) {                  // 0..1023. The pin is active
 // Draw the radar as it now stands and hand it to the sender, strip by strip. The caller holds the radar lock.
 static void paint(Canvas &c) {
   radar.draw(c);
-  if (!boot_note[0]) return;
+  if (!boot_note[0] || radar.screen_off) return;
   int lines = 1 + (note2[0] ? 1 : 0) + (note3[0] ? 1 : 0), top = 300 - (lines - 1) * 22;
   c.blendRect(0, top - 8, SCREEN_W, lines * 22 + 12, rgb(0, 14, 8), 225);
   c.textCentred(180, top, boot_note, 2, rgb(255, 240, 80));
@@ -1466,15 +1466,15 @@ static void applyConfig() {                         // caller holds the lock (or
   snprintf(radar.map_credit, sizeof radar.map_credit, "%s", cfg.map_credit);
   live_mode = cfg.wantsLive();
   if (was_live != live_mode || moved) { radar.count = 0; radar.selected = -1; feed_count = -1; feed_ok_ms = 0; }   // a different sky
-  brightness = cfg.brightness * 1023 / 100;
 }
-// The backlight follows the setting, or the night setting when it is night. Called on a change and once a second.
+// The backlight follows the setting, or the night setting when it is night, and is out while the screen is off. Called
+// on a change and once a second.
 static bool night_now = false;
 static void applyBacklight() {
-  int clock_min; Weather wx;
-  { Lock lock; clock_min = radar.clock_min; wx = pages.wx; }
+  int clock_min; Weather wx; bool off;
+  { Lock lock; clock_min = radar.clock_min; wx = pages.wx; off = radar.screen_off; }
   night_now = isNight(cfg.night, clock_min, wx, cfg.night_start_min, cfg.night_end_min);
-  int want = (night_now ? cfg.night_brightness : cfg.brightness) * 1023 / 100;
+  int want = off ? 0 : (night_now ? cfg.night_brightness : cfg.brightness) * 1023 / 100;
   if (want != brightness) setBacklight(want);
 }
 static void markDirty() { cfg_dirty = true; cfg_dirty_ms = millis(); }
@@ -1632,6 +1632,7 @@ static void hStatus() {
   j += ",\"fs\":" + String(fs_ok ? "true" : "false") + ",\"cache_files\":" + String(cache_files) + ",\"cache_kb\":" + String(cache_bytes / 1024) + ",\"cache_hits\":" + String(cache_hits);
   j += ",\"cache_writes\":" + String(cache_writes) + ",\"cache_evictions\":" + String(cache_evictions) + ",\"fs_free_kb\":" + String(fs_ok ? (unsigned)(fs_free_bytes / 1024) : 0);
   j += ",\"emergency\":\"" + String(watch.have ? watch.target.callsign : "") + "\",\"away\":" + String(watch.away ? "true" : "false") + ",\"watch_polls\":" + String(watch_polls) + ",\"why_home\":\"" + String(watch.why_home) + "\"";
+  j += ",\"screen\":" + String(radar.screen_off ? "false" : "true");
   j += ",\"page\":\"" + String(pageName((Page)radar.page)) + "\",\"night\":" + String(night_now ? "true" : "false") + ",\"weather\":" + String(pages.wx.have ? "true" : "false") +
        ",\"weather_fetches\":" + String(weather_fetches) + ",\"sightings\":" + String(pages.seen.n) + ",\"key_set\":" + String(api_key_now[0] ? "true" : "false");
   j += ",\"zone_min\":" + String(zone_known ? zone_min : -9999);
@@ -1667,9 +1668,9 @@ static void hSettingsPost() {
   server.send(200, "application/json", buf);
 }
 static void hFonts() { char b[600]; fontsJson(b, sizeof b); server.send(200, "application/json", b); }
-static void hPress() { touch(); { Lock lock; doPress(Press::Short, radar, watch, millis()); } ok(); }
-static void hDouble() { touch(); { Lock lock; doPress(Press::Double, radar, watch, millis()); } ok(); }
-static void hHold() { touch(); { Lock lock; doPress(Press::Long, radar, watch, millis()); } markDirty(); ok(); }
+static void hPress() { touch(); { Lock lock; doPress(Press::Short, radar, watch, millis()); } applyBacklight(); ok(); }
+static void hDouble() { touch(); { Lock lock; doPress(Press::Double, radar, watch, millis()); } applyBacklight(); ok(); }
+static void hHold() { touch(); { Lock lock; doPress(Press::Long, radar, watch, millis()); } applyBacklight(); markDirty(); ok(); }
 // Emergencies are rare, so this pretends there is one (over New York, where there is always traffic) for three minutes,
 // to try the notice and the button.
 static void startAlertTest() {
@@ -1842,7 +1843,7 @@ void setup() {
   xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
   drawFrame(!live_mode);
-  ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
+  ledcAttach(PIN_BL, 20000, 10); setBacklight(cfg.brightness * 1023 / 100);   // the light is off until driven: nothing else turns it on after a cold start
 
   uint32_t t0 = millis();
   while (have_wifi && WiFi.status() != WL_CONNECTED && (hunt.state != hunt.IDLE || millis() - t0 < 25000)) { huntTick(millis()); drawFrame(!live_mode); }
@@ -1943,6 +1944,7 @@ void loop() {
     markDirty();
   } else if (press != Press::None) {
     { Lock lock; doPress(press, radar, watch, now); }
+    applyBacklight();                                        // the press may have turned the screen on
     if (press == Press::Long) markDirty();                   // the range is a setting
   }
   if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }

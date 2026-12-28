@@ -227,10 +227,11 @@ static std::string statusJson() {
   char j[800];
   long age = live.last_ok ? (long)time(nullptr) - live.last_ok : -1;
   snprintf(j, sizeof j, "{\"device\":false,\"version\":\"simulator\",\"live\":%s,\"aircraft\":%d,\"feed_age_s\":%ld,\"feed_error\":\"%s\",\"map_missing\":%d,\"range_km\":%d,"
-           "\"lookups\":%d,\"second_opinions\":%d,\"routes_rejected\":%d,\"logos\":%d,\"logos_missing\":%d,\"emergency\":\"%s\",\"away\":%s,\"zone_min\":%d,\"page\":\"%s\",\"night\":%s,\"weather\":%s,\"key_set\":%s}",
+           "\"lookups\":%d,\"second_opinions\":%d,\"routes_rejected\":%d,\"logos\":%d,\"logos_missing\":%d,\"emergency\":\"%s\",\"away\":%s,\"zone_min\":%d,\"screen\":%s,\"page\":\"%s\",\"night\":%s,\"weather\":%s,\"key_set\":%s}",
            live.enabled ? "true" : "false", radar.count, age, jsonEscape(live.last_error).c_str(), radar.map ? map_image.missing : 0, (int)radar.range_km,
            live.lookups, live.second_opinions, live.routes_rejected, logos.fetched, logos.missing,
            watch.have ? jsonEscape(watch.target.callsign).c_str() : "", watch.away ? "true" : "false", live.zone_known ? live.zone_min : -9999,
+           radar.screen_off ? "false" : "true",
            pageName((Page)radar.page), isNight(cfg.night, radar.clock_min, pages.wx, cfg.night_start_min, cfg.night_end_min) ? "true" : "false",
            pages.wx.have ? "true" : "false", cfg.api_key[0] ? "true" : "false");
   return j;

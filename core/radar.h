@@ -156,6 +156,7 @@ struct Radar {
   uint8_t alert_style = 0;                      // 0: an emergency, red and flashing. 1: a visitor, amber and steady
   uint8_t page = 0;                             // which page is showing (a Page; 0 is the radar)
   uint32_t page_since_ms = 0;
+  bool screen_off = false;                      // draw nothing but black; everything else carries on. Not saved: a restart shows the radar
   const PageData *pages = nullptr;              // what the other pages draw from, owned by the caller; see pages.h
   char pin_hex[7] = "";                         // when set, the highlight stays on this aircraft instead of cycling
   float sweep_deg = 0;        // current sweep bearing

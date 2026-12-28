@@ -823,6 +823,7 @@ static void drawNotice(Canvas &c, const Radar &r) {
 }
 
 HOT void Radar::draw(Canvas &c) const {
+  if (screen_off) { c.fill(rgb(0, 0, 0)); return; }
   setFont(set.font);
   if (page != 0 && pages) {                                          // one of the other pages: see pages.cpp
     drawPage(c, *this, *pages);
