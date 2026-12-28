@@ -75,7 +75,7 @@ static esp_err_t arm_err = -1;
 static uint32_t last_activity_ms = 0;
 static void touch();                                // marks deliberate use of the device (defined with the web handlers)
 static uint32_t frame_ms = 0, frames = 0;
-static int brightness = 1023;
+static int brightness = 1023;                       // what the backlight was last set to; only setBacklight changes it
 static char boot_note[40] = "", note2[34] = "", note3[34] = "";   // up to three lines of message over the radar
 static bool live_mode = false;
 static Watch watch;                                 // the worldwide emergency watch (see alert.h); guarded by the radar lock
@@ -1466,7 +1466,6 @@ static void applyConfig() {                         // caller holds the lock (or
   snprintf(radar.map_credit, sizeof radar.map_credit, "%s", cfg.map_credit);
   live_mode = cfg.wantsLive();
   if (was_live != live_mode || moved) { radar.count = 0; radar.selected = -1; feed_count = -1; feed_ok_ms = 0; }   // a different sky
-  brightness = cfg.brightness * 1023 / 100;
 }
 // The backlight follows the setting, or the night setting when it is night. Called on a change and once a second.
 static bool night_now = false;
@@ -1842,7 +1841,7 @@ void setup() {
   xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
   drawFrame(!live_mode);
-  ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
+  ledcAttach(PIN_BL, 20000, 10); setBacklight(cfg.brightness * 1023 / 100);   // the light is off until driven: nothing else turns it on after a cold start
 
   uint32_t t0 = millis();
   while (have_wifi && WiFi.status() != WL_CONNECTED && (hunt.state != hunt.IDLE || millis() - t0 < 25000)) { huntTick(millis()); drawFrame(!live_mode); }
