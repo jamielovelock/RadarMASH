@@ -99,10 +99,15 @@ static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total
 // it internal memory only. There is little of that, and megabytes of external memory. So the large pieces go outside
 // (inside only if that is full), and the small ones, which the sums at the start of a connection use hard, stay inside
 // (outside only if that is full).
+// The lookups' connection goes outside altogether, as does anything that would leave less than TLS_LEAVE inside: two
+// connections being started at once would otherwise use up what the network itself needs.
+static TaskHandle_t feed_task = nullptr, lookup_task = nullptr;
+static bool looking() { return lookup_task && xTaskGetCurrentTaskHandle() == lookup_task; }
+static const size_t TLS_LEAVE = 24 * 1024;
 static void *tlsCalloc(size_t n, size_t size) {
   const uint32_t in = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, out = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-  const bool large = size && n >= 2048 / size;
-  return large ? heap_caps_calloc_prefer(n, size, 2, out, in) : heap_caps_calloc_prefer(n, size, 2, in, out);
+  const bool outside = (size && n >= 2048 / size) || looking() || heap_caps_get_free_size(in) < TLS_LEAVE;
+  return outside ? heap_caps_calloc_prefer(n, size, 2, out, in) : heap_caps_calloc_prefer(n, size, 2, in, out);
 }
 
 // ---- panel ----
@@ -424,7 +429,7 @@ static Aircraft *fresh = nullptr;                   // the feed task's working l
 
 struct RouteEntry { char callsign[9]; RouteInfo info; bool known; uint32_t when_ms; };
 static const int ROUTES_KEPT = 96;                  // more than MAX_AIRCRAFT, or a full sky would be looked up over and over
-static RouteEntry *route_cache = nullptr;           // in PSRAM when there is some; only the feed task uses it
+static RouteEntry *route_cache = nullptr;           // in PSRAM when there is some; written with the lock held
 static int route_next = 0;
 static RouteEntry *findRoute(const char *cs) {
   for (int i = 0; i < ROUTES_KEPT; i++) if (route_cache[i].callsign[0] && strcmp(route_cache[i].callsign, cs) == 0) return &route_cache[i];
@@ -434,29 +439,35 @@ static RouteEntry *findRoute(const char *cs) {
 // Secure connections are checked against the built-in list of certificate authorities (the same list browsers trust),
 // so a feed or map server is who it says it is. Plain http:// addresses, for a server on the home network, are allowed.
 static bool verify_certs = true;
-static WiFiClient plain_client;
+static WiFiClient plain_client[2];                  // one a task, as with the secure ones below
 static void secure(WiFiClientSecure &c) { if (verify_certs) c.useBuiltinCACertBundle(); else c.setInsecure(); }
 
 // Starting a secure connection is a lot of work, and the feed is asked every few seconds, so the last connection is kept
-// and used again if the next request is to the same site. There is memory for only one: it is closed before another is
-// opened. Only the feed task uses it. Anything else that needs the memory sets link_wanted and waits for link_open to clear.
+// and used again if the next request is to the same site. The feed task and the lookup task have one each, so that asking
+// about a route neither closes the feed's nor holds up the positions. Each task closes its own before it opens another.
+// Anything else that needs the memory sets link_wanted and waits for linksOpen() to clear.
 struct Link { WiFiClientSecure tls; HTTPClient http; String site; bool verify; };
-static Link *kept_link = nullptr;
-static volatile bool link_open = false, link_wanted = false;
+static Link *links[2] = {};                         // the feed task's, the lookup task's
+static volatile bool link_open[2] = {}, link_wanted = false;
+static int myLink() { return looking(); }
+static bool linksOpen() { return link_open[0] || link_open[1]; }
 static int links_opened = 0, links_reused = 0;
 // The last request that failed: its HTTP code (429 is the site saying "too many requests"; below 1, no answer; -200, an
 // empty answer) and when. Shown in /api/status, because "the feed had an error" does not say whose fault it was.
 static int fail_code = 0; static uint32_t fail_ms = 0;
-static int last_code = 0;                           // and the code of the last request of all
+static int last_code[2] = {};                       // and the code of the last request of each task
 
 static void closeLink() {
-  if (kept_link) { kept_link->tls.stop(); delete kept_link; kept_link = nullptr; }
-  link_open = false;
+  const int me = myLink();
+  if (links[me]) { links[me]->tls.stop(); delete links[me]; links[me] = nullptr; }
+  link_open[me] = false;
 }
 
 // Sends a request and returns the HTTP code, or less than 1 if there was no answer. The caller reads all of the reply and
 // then calls doneLink(true), or doneLink(false) if it did not: what is left of one reply must not be taken for the next.
 static int getLink(const String &url) {
+  const int me = myLink();
+  Link *&kept_link = links[me];
   int slash = url.indexOf('/', url.indexOf("://") + 3);
   String site = slash < 0 ? url : url.substring(0, slash);
   bool secured = url.startsWith("https://");
@@ -465,7 +476,7 @@ static int getLink(const String &url) {
     if (!again) {
       closeLink();
       kept_link = new Link();
-      link_open = true;
+      link_open[me] = true;
       kept_link->site = site; kept_link->verify = verify_certs;
       secure(kept_link->tls);
       kept_link->http.setReuse(secured);
@@ -474,24 +485,26 @@ static int getLink(const String &url) {
     HTTPClient &http = kept_link->http;
     http.setUserAgent(USER_AGENT);
     http.setConnectTimeout(8000); http.setTimeout(8000);
-    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client, url)) ? http.GET() : -100;
+    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client[me], url)) ? http.GET() : -100;
     if (code > 0 || !again) return code;
     closeLink();                                     // the site had closed the kept one: once more, with a new one
   }
 }
 static void doneLink(bool all_read) {
+  Link *kept_link = links[myLink()];
   if (!kept_link) return;
   kept_link->http.end();
   if (!all_read || !kept_link->site.startsWith("https://") || !kept_link->http.connected()) closeLink();
 }
 
 static bool httpsGet(const String &url, String &body) {
-  int code = last_code = getLink(url);
+  int code = last_code[myLink()] = getLink(url);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
-  if (ok) body = kept_link->http.getString();
+  const bool refused = code == 429 && links[myLink()]->http.getSize() >= 0 && links[myLink()]->http.getSize() < 2048;
+  if (ok || refused) body = links[myLink()]->http.getString();    // (a refusal is read too: the connection is still good)
   if (!ok || !body.length()) { fail_code = code == 200 ? -200 : code; fail_ms = millis() | 1; }
   ok = ok && body.length() > 0;
-  doneLink(ok);
+  doneLink(ok || refused);
   return ok;
 }
 
@@ -505,15 +518,17 @@ static bool aircraftGet(const String &url, String &body) {
 }
 
 static int feed_refusals = 0;                       // positions refused in a row, for asking too often
+static int asked_nm = 0;                            // how far out the last request for positions reached
 static void pollFeed() {
   double lat, lon; int nm, limit;
   { Lock lock; lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm()); limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); }
+  asked_nm = nm;
   String url, url_before;
   { Lock lock; url = url_before = feed_url; }
   url.replace("{lat}", String(lat, 4)); url.replace("{lon}", String(lon, 4)); url.replace("{nm}", String(nm));
   String body;
   int n = aircraftGet(url, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, include_ground, fresh, limit) : -1;
-  feed_refusals = last_code == 429 ? feed_refusals + 1 : 0;
+  feed_refusals = last_code[0] == 429 ? feed_refusals + 1 : 0;
   body = String();
   Lock lock;
   if (radar.home_lat != lat || radar.home_lon != lon) return;   // the scope moved while this was being fetched: wrong sky
@@ -817,7 +832,7 @@ static int pngLine(PNGDRAW *d) {
 static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
   bool ok = false;
   if (getLink(url) == 200) {
-    HTTPClient &http = kept_link->http;
+    HTTPClient &http = links[myLink()]->http;
     len = http.getSize();
     if (len > 0 && len <= 300000 && (data = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM)) != nullptr) {
       // Read until it is all here. A tile arrives in bursts, so a single read with the stream's short timeout gives up early.
@@ -1125,25 +1140,49 @@ static void fetchOneLogo() {
   if (made) heap_caps_free(made);
 }
 
-static void feedTask(void *) {
-  fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
-  for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
-  route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+// What the screen can do without for a moment: the map, logos, the weather and routes. Some of these sites take seconds.
+static void lookUp() {
+  updateMap(); fetchOneLogo();                               // these can work from the kept copies before Wi-Fi is up
+  if (WiFi.status() != WL_CONNECTED) return;
+  lookupZone();
+  if (route_cache && live_mode) lookupRoutes();
+}
+
+static void lookupTask(void *) {
+  lookup_task = xTaskGetCurrentTaskHandle();
   while (map_busy) vTaskDelay(1);
   for (;;) {
-    uint32_t began = millis();
+    const bool offline = WiFi.status() != WL_CONNECTED;
+    const uint32_t began = millis(), seen = feed_ok_ms, every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL;
+    if (!link_wanted) lookUp();
+    closeLink();                                             // the next question is often for another site
+    // Until there are new positions, which may bring new callsigns, or it is time anyway.
+    while (link_wanted || (millis() - began < every && feed_ok_ms == seen && !(offline && WiFi.status() == WL_CONNECTED))) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      if (!offline && !link_wanted) updateMap();             // a new range does not wait for the next round
+    }
+  }
+}
+
+static bool feedTooNear() { Lock lock; return feedRadiusNm(radar.feedRangeKm()) > asked_nm; }
+
+static void feedTask(void *) {
+  const bool alone = !psramOk();                             // no memory for a second connection: one task does it all
+  fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
+  for (;;) {
+    const uint32_t began = millis();
     const bool offline = WiFi.status() != WL_CONNECTED;
     if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-    updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
-    if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
-    if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
+    if (fresh && route_cache && live_mode && !offline) pollFeed();
+    if (!offline) watchWorld();
+    if (alone) lookUp();
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
     uint32_t rest = feedRestMs(every, took, live_mode ? feed_refusals : 0, esp_random());
-    for (uint32_t from = millis(); millis() - from < rest && !link_wanted && !(offline && WiFi.status() == WL_CONNECTED); ) {
-      vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
-      if (!offline) updateMap();                             // a new range does not wait for the next round
-    }
+    // A wider range has aircraft that have not been asked for yet: that does not wait.
+    for (uint32_t from = millis(); millis() - from < rest && !link_wanted && !(live_mode && feedTooNear()) && !(offline && WiFi.status() == WL_CONNECTED); )
+      vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(50, rest)));
   }
 }
 
@@ -1778,7 +1817,7 @@ static void hBench() {
   void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
   if (!mem) { server.send(503, "text/plain", "no memory"); return; }
   link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
-  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) { delay(20); esp_task_wdt_reset(); }
+  for (uint32_t from = millis(); linksOpen() && millis() - from < 20000; ) { delay(20); esp_task_wdt_reset(); }
   String j = "[";
   {
     Lock lock;
@@ -1817,6 +1856,7 @@ static void hStatus() {
   j += ",\"map\":" + String(radar.map ? "true" : "false") + ",\"map_zoom\":" + String(map_front ? map_front->zoom : -1);
   j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
   j += ",\"time_set\":" + String(time(nullptr) > 1700000000 ? "true" : "false") + ",\"verify_certs\":" + String(verify_certs ? "true" : "false");
+  j += ",\"stack_feed\":" + String(feed_task ? (int)uxTaskGetStackHighWaterMark(feed_task) : 0) + ",\"stack_lookup\":" + String(lookup_task ? (int)uxTaskGetStackHighWaterMark(lookup_task) : 0);
   j += ",\"links_opened\":" + String(links_opened) + ",\"links_reused\":" + String(links_reused);
   j += ",\"fail_code\":" + String(fail_code) + ",\"fail_age_s\":" + String(fail_ms ? (int)((millis() - fail_ms) / 1000) : -1);
   j += ",\"logos\":" + String(logos_loaded) + ",\"logos_missing\":" + String(logos_missing);
@@ -1943,9 +1983,9 @@ static void hPanel() {
 }
 static void hTlsTest() {
   touch();
-  link_wanted = true;                                // there is memory for one secure connection at a time
+  link_wanted = true;                                // leave the memory to this
   bool watched = esp_task_wdt_delete(nullptr) == ESP_OK;    // one slow site can outlast the watchdog, which would restart the radar
-  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) delay(20);
+  for (uint32_t from = millis(); linksOpen() && millis() - from < 20000; ) delay(20);
   static const char *const sites[] = {"https://expired.badssl.com/", "https://self-signed.badssl.com/", "https://wrong.host.badssl.com/",
                                       "https://untrusted-root.badssl.com/", "https://tile.openstreetmap.org/0/0/0.png"};
   String j = String("{\"checking\":") + (verify_certs ? "true" : "false") + ",\"time_set\":" + (time(nullptr) > 1700000000 ? "true" : "false") + ",\"connected\":{";
@@ -2049,7 +2089,9 @@ void setup() {
   // the first core's interrupts off, at every idle moment.
   esp_log_level_set("*", ESP_LOG_NONE);
   // Before the wait for Wi-Fi: a map kept from last time is on screen while the network is still being joined.
-  xTaskCreatePinnedToCore(feedTask, "feed", 12288, nullptr, 1, nullptr, 0);
+  route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  xTaskCreatePinnedToCore(feedTask, "feed", 8192, nullptr, 1, &feed_task, 0);
+  if (psramOk()) xTaskCreatePinnedToCore(lookupTask, "lookup", 8192, nullptr, 1, &lookup_task, 0);
 
   uint32_t t0 = millis();
   while (have_wifi && WiFi.status() != WL_CONNECTED && (hunt.state != hunt.IDLE || millis() - t0 < 25000)) { huntTick(millis()); drawFrame(!live_mode); }
