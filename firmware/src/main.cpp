@@ -30,6 +30,7 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_psram.h>
+#include <esp_log.h>
 #include <esp_task_wdt.h>
 #include <esp_mac.h>
 #include <esp_wifi.h>
@@ -1925,6 +1926,9 @@ void setup() {
   // sender, and when several are busy at once (a scan during a map download, say) idle can go unserved for seconds
   // without anything being wrong. That reset the device twice.
   disableCore0WDT();
+  // The idle hook still feeds the watchdog, and each failed try printed an error to the serial port: about 5 ms with
+  // the first core's interrupts off, at every idle moment.
+  esp_log_level_set("*", ESP_LOG_NONE);
   enableLoopWDT();
 }
 
