@@ -20,6 +20,8 @@
 #include <HTTPClient.h>
 #include <LittleFS.h>
 #include <PNGdec.h>
+#include <miniz.h>
+#include "quicktile.h"
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -785,6 +787,7 @@ static String map_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 static char map_credit[28] = "(c) OpenStreetMap";
 static MapImage *map_front = nullptr, *map_back = nullptr;   // front is on screen; back is being built
 static uint16_t *tile_px = nullptr;                          // one decoded tile
+static uint8_t *tile_raw = nullptr;                          // working memory for decoding it
 static PNG *png = nullptr;
 static int map_tiles_fetched = 0, map_tiles_failed = 0, map_decode_failed = 0, map_missing = -1;
 static uint32_t map_built_ms = 0;
@@ -823,24 +826,61 @@ static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
   return ok;
 }
 
+// Unpacks with the routine in the chip's ROM. Its 11 KB of tables go in the fast memory if there is plenty.
+struct RomInflater : Inflater {
+  tinfl_decompressor *d;
+  bool begun = false;
+  RomInflater() {
+    const bool plenty = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > 80 * 1024;
+    d = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), plenty ? MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT : MALLOC_CAP_SPIRAM);
+  }
+  ~RomInflater() { heap_caps_free(d); }
+  bool feed(const uint8_t *in, size_t n, bool more, uint8_t *out, size_t size, size_t &pos) override {
+    if (!d) return false;
+    if (!begun) { tinfl_init(d); begun = true; }
+    size_t took = n, made = size - pos;
+    const int s = tinfl_decompress(d, in, &took, out, out + pos, &made,
+                                   TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | (more ? TINFL_FLAG_HAS_MORE_INPUT : 0));
+    pos += made;
+    return s == TINFL_STATUS_DONE || (more && s == TINFL_STATUS_NEEDS_MORE_INPUT);
+  }
+};
+
+static bool quickDecode(const RawTile &t, uint8_t *raw, uint16_t *out) {
+  RomInflater inflater;
+  return raw && quickTile(t.data, t.len, inflater, raw, out);
+}
+
+static void tilePath(char (&path)[48], int z, int x, int y) { snprintf(path, sizeof path, "/rm/t%08x_%d_%d_%d", (unsigned)hashText(map_url), z, x, y); }
+
+// The tile as it was downloaded: from memory, from flash, or (if `online`) from the network.
+static RawTile *rawTile(int z, int x, int y, bool online) {
+  for (RawTile &r : raw_tiles) if (r.data && r.z == z && r.x == x && r.y == y) return &r;
+  uint8_t *data = nullptr; int len = 0;
+  char path[48];
+  tilePath(path, z, x, y);
+  if (online) {
+    String url = map_url;
+    url.replace("{z}", String(z)); url.replace("{x}", String(x)); url.replace("{y}", String(y)); url.replace("{s}", "a");
+    bool cached = false, keep;
+    { Lock lock; keep = !watch.away; }                       // a visit to an emergency somewhere is not worth keeping
+    if (!fetchCached(path, url, data, len, keep, cached)) { map_tiles_failed++; return nullptr; }
+    if (!cached) map_tiles_fetched++;
+  } else {
+    bool stale;
+    if (!cacheRead(path, data, len, stale)) return nullptr;
+  }
+  RawTile *t = &raw_tiles[raw_next]; raw_next = (raw_next + 1) % (int)(sizeof raw_tiles / sizeof raw_tiles[0]);
+  if (t->data) heap_caps_free(t->data);
+  *t = RawTile{z, x, y, data, len};
+  return t;
+}
+
 struct DeviceTiles : TileSource {
-  char last_path[48];
   const uint16_t *tile(int z, int x, int y) override {
-    RawTile *t = nullptr;
-    for (RawTile &r : raw_tiles) if (r.data && r.z == z && r.x == x && r.y == y) { t = &r; break; }
-    if (!t) {
-      String url = map_url;
-      url.replace("{z}", String(z)); url.replace("{x}", String(x)); url.replace("{y}", String(y)); url.replace("{s}", "a");
-      uint8_t *data = nullptr; int len = 0;
-      bool cached = false, keep;
-      { Lock lock; keep = !watch.away; }                     // a visit to an emergency somewhere is not worth keeping
-      snprintf(last_path, sizeof last_path, "/rm/t%08x_%d_%d_%d", (unsigned)hashText(map_url), z, x, y);
-      if (!fetchCached(last_path, url, data, len, keep, cached)) { map_tiles_failed++; return nullptr; }
-      if (!cached) map_tiles_fetched++;
-      t = &raw_tiles[raw_next]; raw_next = (raw_next + 1) % (int)(sizeof raw_tiles / sizeof raw_tiles[0]);
-      if (t->data) heap_caps_free(t->data);
-      *t = RawTile{z, x, y, data, len};
-    }
+    RawTile *t = rawTile(z, x, y, true);
+    if (!t) return nullptr;
+    if (quickDecode(*t, tile_raw, tile_px)) return tile_px;
     bool ok = png->openRAM(t->data, t->len, pngLine) == PNG_SUCCESS;
     if (ok) {
       ok = png->getWidth() == TILE_SIZE && png->getHeight() == TILE_SIZE && png->decode(nullptr, 0) == PNG_SUCCESS;
@@ -848,8 +888,9 @@ struct DeviceTiles : TileSource {
     }
     if (!ok) {                                               // do not keep a tile we cannot read, in memory or in flash
       map_decode_failed++; heap_caps_free(t->data); t->data = nullptr;
-      snprintf(last_path, sizeof last_path, "/rm/t%08x_%d_%d_%d", (unsigned)hashText(map_url), z, x, y);
-      cacheRemove(last_path);
+      char path[48];
+      tilePath(path, z, x, y);
+      cacheRemove(path);
     }
     return ok ? tile_px : nullptr;
   }
@@ -862,55 +903,73 @@ static bool mapSetup() {
   void *a = heap_caps_malloc(sizeof(MapImage), MALLOC_CAP_SPIRAM), *b = heap_caps_malloc(sizeof(MapImage), MALLOC_CAP_SPIRAM);
   void *p = heap_caps_malloc(sizeof(PNG), MALLOC_CAP_SPIRAM);
   tile_px = (uint16_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 2, MALLOC_CAP_SPIRAM);
-  if (!a || !b || !p || !tile_px) return false;
+  tile_raw = (uint8_t *)heap_caps_malloc(QUICK_RAW_BYTES, MALLOC_CAP_SPIRAM);
+  if (!a || !b || !p || !tile_px || !tile_raw) return false;
   map_front = new (a) MapImage(); map_back = new (b) MapImage(); png = new (p) PNG();
   return true;
 }
-
-// The finished picture is kept too, so that a restart has the map on screen from the first frame: a radar seldom moves.
-static const char *PICTURE_PATH = "/rm/picture";
-static const uint32_t PICTURE_SETTLED_MS = 5UL * 60UL * 1000UL;   // not kept while someone is still trying ranges: writing it takes seconds
-struct PictureHead { uint32_t magic, key; };
-static const uint32_t PICTURE_MAGIC = 0x31504D52;                 // "RMP1": change it if composeMap() draws differently
-static uint32_t picture_kept = 0;                                 // the key of the one in flash
 
 static String mapKey(double lat, double lon, float range, MapStyle style, int detail) {
   return String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
 }
 
-// Called once, before the first frame and before the feed task runs.
-static void loadPicture() {
-  if (!radar.set.map || !fs_ok || !mapSetup()) return;
-  uint8_t *data = nullptr; int len = 0; bool stale = false;
-  if (!cacheRead(PICTURE_PATH, data, len, stale)) return;
-  PictureHead head = {};
-  if (len == (int)(sizeof head + sizeof map_front->px)) memcpy(&head, data, sizeof head);
-  const String key = mapKey(radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
-  if (head.magic == PICTURE_MAGIC) picture_kept = head.key;
-  if (head.magic == PICTURE_MAGIC && head.key == hashText(key)) {
-    memcpy(map_front->px, data + sizeof head, sizeof map_front->px);
-    map_front->ready = true; map_back->version = ++map_front->version;
-    radar.map = map_front;
-    snprintf(radar.map_credit, sizeof radar.map_credit, "%s", map_credit);
-    map_missing = 0; map_built_ms = millis(); map_built_for = key;
-  }
-  heap_caps_free(data);
+// The new map in map_back goes on screen. The caller holds the radar lock.
+static void showMap(const String &key, int missing) {
+  MapImage *t = map_front; map_front = map_back; map_back = t;
+  map_back->version = map_front->version;           // keep the two counters in step so every rebuild looks new
+  radar.map = map_front;
+  snprintf(radar.map_credit, sizeof radar.map_credit, "%s", map_credit);
+  map_missing = missing; map_built_ms = millis(); map_built_for = key;
 }
 
-static void keepPicture() {
-  if (!fs_ok || !map_front || map_missing != 0 || millis() - map_built_ms < PICTURE_SETTLED_MS) return;
-  const uint32_t key = hashText(map_built_for);
-  if (key == picture_kept) return;
-  { Lock lock; if (watch.away) return; }                          // a visit is not where the radar lives
-  const int len = sizeof(PictureHead) + sizeof map_front->px;
-  uint8_t *data = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-  if (!data) return;
-  const PictureHead head = {PICTURE_MAGIC, key};
-  memcpy(data, &head, sizeof head);
-  memcpy(data + sizeof head, map_front->px, sizeof map_front->px);
-  cacheWrite(PICTURE_PATH, data, len);
-  heap_caps_free(data);
-  picture_kept = key;                                             // written or not: no second try until the map changes
+// At the start, a map whose tiles are all kept is built while the panel and Wi-Fi are being started, each core taking a
+// tile at a time, so that it is there when the screen lights up. If anything is missing it is left to the feed task.
+struct EarlyMap {
+  MapPlan *plan = nullptr;
+  SemaphoreHandle_t tiles_mu = nullptr;                          // the kept tiles, and reading them from flash
+  std::atomic<int> next{0}, working{0};
+  std::atomic<bool> failed{false}, busy{false};
+};
+static EarlyMap early;
+static const uint32_t EARLY_WAIT_MS = 1500;                      // since the start: no longer than this is the screen kept dark for it
+
+static void earlyMapTask(void *) {
+  uint16_t *px = (uint16_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 2, MALLOC_CAP_SPIRAM);
+  uint8_t *raw = (uint8_t *)heap_caps_malloc(QUICK_RAW_BYTES, MALLOC_CAP_SPIRAM);
+  if (!px || !raw) early.failed = true;
+  for (int i; !early.failed && (i = early.next++) < early.plan->tiles();) {
+    int x, y;
+    if (!early.plan->where(i, x, y)) continue;
+    xSemaphoreTake(early.tiles_mu, portMAX_DELAY);
+    const RawTile *t = rawTile(early.plan->zoom, x, y, false);
+    xSemaphoreGive(early.tiles_mu);
+    if (t && quickDecode(*t, raw, px)) drawMapTile(*map_back, *early.plan, i, px);
+    else early.failed = true;
+  }
+  heap_caps_free(px); heap_caps_free(raw);
+  if (--early.working == 0) {                                    // the last one out
+    if (!early.failed) {
+      finishMap(*map_back, 0);
+      Lock lock;
+      showMap(mapKey(radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail), 0);
+    }
+    heap_caps_free(early.plan); early.plan = nullptr;
+    early.busy = false;
+  }
+  vTaskDelete(nullptr);
+}
+
+static void startEarlyMap() {
+  if (!radar.set.map || !fs_ok || !mapSetup()) return;
+  early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  early.tiles_mu = xSemaphoreCreateMutex();
+  if (!early.plan || !early.tiles_mu) return;
+  planMap(*early.plan, *map_back, radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
+  if (early.plan->tiles() > (int)(sizeof raw_tiles / sizeof raw_tiles[0])) { heap_caps_free(early.plan); early.plan = nullptr; return; }   // one would push another out
+  early.working = 2; early.busy = true;
+  int started = 0;
+  for (int core = 0; core < 2; core++) started += xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, 1, nullptr, core) == pdPASS;
+  if (started < 2 && (early.failed = true, early.working -= 2 - started) == 0) early.busy = false;
 }
 
 // Rebuild the map when home, range, style or source changes, and retry now and then while tiles are missing.
@@ -925,11 +984,7 @@ static void updateMap() {
   int missing = composeMap(*map_back, device_tiles, lat, lon, range, style, detail);
   if (missing && !been_online) return;                // starting up, not all kept: no half map, and no minute's wait once Wi-Fi is up
   Lock lock;
-  MapImage *t = map_front; map_front = map_back; map_back = t;
-  map_back->version = map_front->version;           // keep the two counters in step so every rebuild looks new
-  radar.map = map_front;
-  snprintf(radar.map_credit, sizeof radar.map_credit, "%s", map_credit);
-  map_missing = missing; map_built_ms = millis(); map_built_for = key;
+  showMap(key, missing);
 }
 
 // ---- airline logos (needs PSRAM) ----
@@ -1042,11 +1097,12 @@ static void feedTask(void *) {
   fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
   route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  while (early.busy) vTaskDelay(1);
   for (;;) {
     uint32_t began = millis();
     const bool offline = WiFi.status() != WL_CONNECTED;
     if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-    updateMap(); keepPicture(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
+    updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
     if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
     if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
@@ -1915,7 +1971,7 @@ void setup() {
     uint8_t *icons = (uint8_t *)heap_caps_malloc(ICONS_KEPT * ICON_BYTES, MALLOC_CAP_SPIRAM);
     if (icons) { keepIconsIn(icons, ICONS_KEPT); icons_ok = true; }
   }
-  loadPicture();
+  startEarlyMap();
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
 
@@ -1945,6 +2001,7 @@ void setup() {
   // The helper needs the kept icons and blips: without them a strip works things out again, which both cores cannot share.
   if (radar.cache && icons_ok) xTaskCreatePinnedToCore(helperTask, "draw2", 8192, nullptr, 2, &helper, 0);   // above the feed: sharing evenly with it made frames wait during a fetch
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
+  while (early.busy && millis() < EARLY_WAIT_MS) delay(1);   // a kept map is nearly done: let it be in the first picture
   drawFrame(!live_mode);
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
 
