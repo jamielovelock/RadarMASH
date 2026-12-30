@@ -8,10 +8,17 @@
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include <esp_cpu.h>
+#include <freertos/FreeRTOS.h>
 #define CYCLES() esp_cpu_get_cycle_count()
+static portMUX_TYPE icon_mu = portMUX_INITIALIZER_UNLOCKED;
+#define ICON_LOCK() taskENTER_CRITICAL(&icon_mu)
+#define ICON_UNLOCK() taskEXIT_CRITICAL(&icon_mu)
 #else
 #define CYCLES() 0u
+#define ICON_LOCK()
+#define ICON_UNLOCK()
 #endif
+#define ADD(var, v) __atomic_fetch_add(&(var), (v), __ATOMIC_RELAXED)   // both cores may draw strips
 
 namespace rm {
 
@@ -385,16 +392,16 @@ HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, 
       cx = end;
     }
     const uint32_t t1 = CYCLES();
-    scope_copy_cy += t1 - t0;
+    ADD(scope_copy_cy, t1 - t0);
     if (!trail_row) continue;
     const uint16_t *bearing = cache.bearing + y * SCREEN_W;
-    scope_trail_px += x1 - x0 + 1;
+    ADD(scope_trail_px, (uint32_t)(x1 - x0 + 1));
     for (int x = x0; x <= x1; x++) {                                // no tests: past the trail the table adds nothing
       unsigned behind = (uint16_t)(sweep16 - bearing[x]) >> 6;
       if (behind > (unsigned)TRAIL_STEPS) behind = TRAIL_STEPS;
       row[x] = (uint16_t)trailed(fuse ? bg[x] : row[x], trail[behind]);
     }
-    scope_trail_cy += CYCLES() - t1;
+    ADD(scope_trail_cy, CYCLES() - t1);
   }
 }
 
@@ -431,7 +438,7 @@ static const Tri SHAPE_ARROW[] = {                      // plain arrowhead, when
 // aircraft on every frame is slow on the device. A mask is kept per shape, size and heading (in 2 degree steps).
 static const int ICON = 32;                               // masks are ICON x ICON, centred on the aircraft
 static_assert(ICON_BYTES == ICON * ICON, "one byte of coverage per pixel");
-struct IconMask { const Tri *tris; uint8_t size, heading; uint32_t used; };   // the coverage itself is in icon_px
+struct IconMask { const Tri *tris; uint8_t size, heading; bool ready; uint32_t used; };   // ready: filled in; the coverage itself is in icon_px
 static IconMask icon_masks[ICONS_KEPT];
 static uint8_t *icon_px = nullptr;
 static int icons_kept = 0;
@@ -485,18 +492,23 @@ HOT static void drawTris(Canvas &c, const Tri *t, int n, float x, float y, float
     static uint8_t own[8 * ICON_BYTES];
     keepIconsIn(own, 8);
   }
+  // Both cores may draw: one claims a mask under the lock and fills it outside it; the other waits for it to be ready.
+  // Only the least recently used is ever reused, never one still being drawn while 96 are kept.
   IconMask *m = nullptr, *oldest = &icon_masks[0];
+  ICON_LOCK();
   for (int i = 0; i < icons_kept; i++) {
     IconMask &e = icon_masks[i];
     if (e.tris == t && e.size == (uint8_t)size && e.heading == heading) { m = &e; break; }
     if (e.used < oldest->used) oldest = &e;
   }
-  if (!m) {
-    m = oldest;
-    m->tris = t; m->size = (uint8_t)size; m->heading = heading;
-    fillMask(icon_px + (m - icon_masks) * ICON_BYTES, t, n, size, heading * 2.0f);
-  }
+  const bool fill = !m;
+  if (fill) { m = oldest; m->tris = t; m->size = (uint8_t)size; m->heading = heading; m->ready = false; }
   m->used = ++icon_clock;
+  ICON_UNLOCK();
+  if (fill) {
+    fillMask(icon_px + (m - icon_masks) * ICON_BYTES, t, n, size, heading * 2.0f);
+    __atomic_store_n(&m->ready, true, __ATOMIC_RELEASE);
+  } else while (!__atomic_load_n(&m->ready, __ATOMIC_ACQUIRE)) {}
   const uint8_t *px = icon_px + (m - icon_masks) * ICON_BYTES;
   int reach = (int)(size * 1.25f) + 2;                    // no silhouette has a point further out than this
   if (reach > ICON / 2) reach = ICON / 2;
@@ -748,7 +760,7 @@ static void fmt03(char *out, int v) {
 HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, const Logo *logo) {
   // Drawing only what changed: pass over an aircraft that has nothing in the cells this strip needs.
   uint32_t t = CYCLES();                                             // speed test: where strip time goes
-  auto lap = [&](uint32_t &acc) { const uint32_t n = CYCLES(); if (!c.record) acc += n - t; t = n; };
+  auto lap = [&](uint32_t &acc) { const uint32_t n = CYCLES(); if (!c.record) ADD(acc, n - t); t = n; };
   if (b.trail_n && !(c.plan && c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0))) drawTrail(c, b);
   lap(draw_trail_cy);
   if (c.plan ? c.skip(b.x0, b.y0, b.x1, b.y1, 0) : b.y1 < c.y0 || b.y0 >= c.y0 + c.rows) return;

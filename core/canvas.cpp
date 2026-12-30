@@ -380,6 +380,7 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
   if (scale < 1) return;
   if (const FontFace *f = faceFor(scale)) {
     if (y + f->height <= y0 || y >= y0 + rows) return;
+    if (record && glyph_mode) runsFor(f);                          // decoded in the first pass: two cores may draw the strips
     if (record || plan) {
       int left = x, right = x, pen = x;                            // a letter may lean out past its own width
       for (const char *p = s; *p; p++) {

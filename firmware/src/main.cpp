@@ -36,6 +36,7 @@
 #include <esp_wifi.h>
 #include <mbedtls/platform.h>
 #include <mbedtls/sha256.h>
+#include <atomic>
 
 #include "admin_html.h"
 #include "alert.h"
@@ -107,13 +108,14 @@ static void *tlsCalloc(size_t n, size_t size) {
 // and hands it over; the sender task works out what changed, turns it for the panel and clocks it out over SPI while the
 // loop is already drawing the next strip.
 // Word-aligned: the checksum reads the strips a word at a time, and the SPI driver's DMA wants an aligned buffer.
-static const int STRIPS = 3;                              // one being sent, one waiting, one being drawn
+static const int STRIPS = 3;                              // one being sent, two being drawn. A fourth: 5% faster with 8 planes, for 14 KB of scarce memory
 static uint16_t strips[STRIPS][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
 static const int PIECE = 60;                              // columns turned and sent at a time
 static const int HALF = PIECE / 2;                        // with overlap: one half on the wire while the other is turned
 static uint16_t turned[PIECE * BAND_ROWS] __attribute__((aligned(4)));         // a piece of a block as the panel wants it (sender task only)
 static bool raw_window = true, overlap = true;            // /bench?win=0&overlap=0 turn them off, to compare
 struct StripJob { uint8_t buf; int16_t y0; bool last; uint32_t drawn; };   // drawn: a bit for each cell that was
+static const uint8_t NO_STRIP = 0xFF;                     // a job that only ends the frame
 static QueueHandle_t free_q, work_q;
 static volatile uint32_t frames_out = 0, frames_sent = 0;  // handed to the sender, and finished by it: equal when it is idle
 static volatile uint32_t picture = 0;                     // running checksum of every frame sent, for the speed test
@@ -197,7 +199,15 @@ HOT static void window(const uint8_t *cols, const uint8_t *rows) {
 static spi_transaction_t wire;
 static bool flying = false;
 static int side = 0;
-HOT static void land() { if (flying) { spi_device_polling_end(panel, portMAX_DELAY); flying = false; } }
+// irq: sleep while a piece is on the wire instead of watching it, so the drawing helper on this core can use that time.
+static bool irq_send = true;                               // /bench?irq=0 to compare
+HOT static void land() {
+  if (!flying) return;
+  spi_transaction_t *r;
+  if (irq_send) spi_device_get_trans_result(panel, &r, portMAX_DELAY);
+  else spi_device_polling_end(panel, portMAX_DELAY);
+  flying = false;
+}
 
 // The panel is mounted a quarter turn round: upright (x, y) is panel column 359 - y, panel row x. So an upright block of
 // rows and columns becomes a block of panel columns and rows, sent row by row, most-significant byte first.
@@ -218,7 +228,7 @@ HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // c
     wire = {};
     wire.length = (size_t)n * 16;
     wire.tx_buffer = out;
-    const esp_err_t e = spi_device_polling_start(panel, &wire, portMAX_DELAY);
+    const esp_err_t e = irq_send ? spi_device_queue_trans(panel, &wire, portMAX_DELAY) : spi_device_polling_start(panel, &wire, portMAX_DELAY);
     flying = e == ESP_OK;
     if (!flying) panel_err = e;
   }
@@ -260,9 +270,9 @@ HOT static void senderTask(void *) {
   StripJob job;
   for (;;) {
     xQueueReceive(work_q, &job, portMAX_DELAY);
-    pushBand(strips[job.buf], job.y0, job.drawn);
+    if (job.buf != NO_STRIP) pushBand(strips[job.buf], job.y0, job.drawn);
     if (job.last || !uxQueueMessagesWaiting(work_q)) land();   // nothing left in flight when the sender may wait
-    xQueueSend(free_q, &job.buf, portMAX_DELAY);
+    if (job.buf != NO_STRIP) xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
       for (auto &row : slice_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
       frames_sent = frames_sent + 1;
@@ -298,6 +308,51 @@ static void paint(Canvas &c) {
 }
 
 static bool still = false;                                 // nothing on the screen changed in the last frame
+
+// Both cores draw. The strips a frame needs are taken one at a time by whichever is free: the main loop, or a helper on
+// the sender's core, which sends for only part of each frame. The helper gives way to the sender (a higher priority).
+static bool two_cores = true;                              // /bench?cores=1 to compare
+static TaskHandle_t helper = nullptr;
+static uint8_t strip_list[SCREEN_H / BAND_ROWS];
+static std::atomic<uint32_t> work{0};                      // the frame's strips: how many << 8 | the next to take
+static std::atomic<int> helping{0};
+static uint32_t perf_help_us = 0, perf_help_strips = 0;
+
+static int claimStrip() {
+  uint32_t v = work.load();
+  do { if ((v & 0xFF) >= (v >> 8 & 0xFF)) return -1; } while (!work.compare_exchange_weak(v, v + 1));
+  return strip_list[v & 0xFF];
+}
+
+HOT static void drawStrip(int i, bool help) {
+  const int y0 = i * BAND_ROWS;
+  const uint32_t drawn = plan.dirty[i];
+  uint8_t buf;
+  const uint32_t w = micros();
+  xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
+  const uint32_t t = micros();
+  Canvas c(strips[buf], y0, BAND_ROWS);
+  c.plan = &plan;
+  paint(c);
+  const uint32_t d = micros() - t;
+  if (help) { perf_help_us += d; perf_help_strips++; }
+  else { perf_wait_us += t - w; perf_draw_us += d; }
+  __atomic_fetch_add(&perf_drawn_cells, (uint32_t)__builtin_popcount(drawn), __ATOMIC_RELAXED);
+  StripJob job{buf, (int16_t)y0, false, drawn};
+  xQueueSend(work_q, &job, portMAX_DELAY);
+}
+
+HOT static void helperTask(void *) {
+  uint32_t paused = 0;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    helping++;                                             // before taking a strip: the loop waits for this to drop
+    for (int i; (i = claimStrip()) >= 0;) drawStrip(i, true);
+    helping--;
+    if (millis() - paused >= 100) { vTaskDelay(pdMS_TO_TICKS(1)); paused = millis(); }   // let this core's idle task run
+  }
+}
+
 static void renderFrame() {
   still = true;
   radar.prepare();
@@ -308,24 +363,15 @@ static void renderFrame() {
   plan.finish();
   perf_plan_us += micros() - p;
   frames_out = frames_out + 1;
-  for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
-    const uint32_t drawn = plan.dirty[y0 / BAND_ROWS];
-    const bool last = y0 + BAND_ROWS >= SCREEN_H;
-    if (drawn) still = false;
-    if (!drawn && !last) continue;                         // nothing to send; the last one also ends the frame
-    uint8_t buf;
-    uint32_t w = micros();
-    xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
-    perf_wait_us += micros() - w;
-    uint32_t t = micros();
-    Canvas c(strips[buf], y0, BAND_ROWS);
-    c.plan = &plan;
-    if (drawn) paint(c);
-    perf_drawn_cells += __builtin_popcount(drawn);
-    perf_draw_us += micros() - t;
-    StripJob job{buf, (int16_t)y0, last, drawn};
-    xQueueSend(work_q, &job, portMAX_DELAY);
-  }
+  uint32_t n = 0;
+  for (int i = 0; i < SCREEN_H / BAND_ROWS; i++) if (plan.dirty[i]) strip_list[n++] = (uint8_t)i;
+  if (n) still = false;
+  work.store(n << 8);
+  if (two_cores && helper && n > 1) xTaskNotifyGive(helper);
+  for (int i; (i = claimStrip()) >= 0;) drawStrip(i, false);
+  while (helping.load()) {}                                // the helper finishes the strip it took
+  StripJob end{NO_STRIP, 0, true, 0};
+  xQueueSend(work_q, &end, portMAX_DELAY);
   frames++; perf_frames++;
 }
 
@@ -1548,7 +1594,7 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
   while (frames_sent != frames_out) delay(1);
   picture = 2166136261u;
   scope_copy_cy = scope_trail_cy = scope_trail_px = plan_layout_cy = plan_work_cy = draw_trail_cy = draw_icon_cy = draw_label_cy = 0;
-  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
+  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = perf_help_us = perf_help_strips = 0;
   const uint32_t start = micros();
   uint32_t last = start;
   for (int i = 0; i < n; i++) {
@@ -1571,6 +1617,7 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
          ",\"copy_us\":" + String(scope_copy_cy / 240 / n) + ",\"trail_us\":" + String(scope_trail_cy / 240 / n) + ",\"trail_px\":" + String(scope_trail_px / n) +
          ",\"layout_us\":" + String(plan_layout_cy / 240 / n) + ",\"work_us\":" + String(plan_work_cy / 240 / n) +
          ",\"trails_us\":" + String(draw_trail_cy / 240 / n) + ",\"icons_us\":" + String(draw_icon_cy / 240 / n) + ",\"labels_us\":" + String(draw_label_cy / 240 / n) +
+         ",\"help_us\":" + String(perf_help_us / n) + ",\"help_strips_x10\":" + String(perf_help_strips * 10 / n) +
          ",\"picture\":\"" + String(picture, HEX) + "\"}";
 }
 
@@ -1585,6 +1632,8 @@ static void hBench() {
   if (server.hasArg("flash")) flash_mode::set(server.arg("flash") != "0");
   if (server.hasArg("fuse")) scope_fuse = server.arg("fuse") != "0";
   if (server.hasArg("glyphs")) glyph_mode = constrain(server.arg("glyphs").toInt(), 0, 2);
+  if (server.hasArg("irq")) { while (frames_sent != frames_out) delay(1); irq_send = server.arg("irq") != "0"; }
+  if (server.hasArg("cores")) two_cores = server.arg("cores") != "1";
   void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
   if (!mem) { server.send(503, "text/plain", "no memory"); return; }
   link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
@@ -1806,6 +1855,7 @@ void setup() {
   if (psramOk()) mbedtls_platform_set_calloc_free(tlsCalloc, free);   // before anything opens a secure connection
   flash_mode::set(true);                                       // four-wire flash reads: the drawing code runs from flash
   radar_mu = xSemaphoreCreateMutex();
+  bool icons_ok = false;
   radar.logos = &device_logos;
   cacheSetup();
   loadConfig();                                                // saved settings, before anything is drawn
@@ -1813,7 +1863,7 @@ void setup() {
     void *mem = heap_caps_malloc(sizeof(ScopeCache), MALLOC_CAP_SPIRAM);
     if (mem) radar.cache = new (mem) ScopeCache();
     uint8_t *icons = (uint8_t *)heap_caps_malloc(ICONS_KEPT * ICON_BYTES, MALLOC_CAP_SPIRAM);
-    if (icons) keepIconsIn(icons, ICONS_KEPT);
+    if (icons) { keepIconsIn(icons, ICONS_KEPT); icons_ok = true; }
   }
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
@@ -1838,9 +1888,11 @@ void setup() {
 #endif
 
   if (cold) { delay(300); panelInit(true); }                   // (before the sender task: nothing else is on the wire yet)
-  free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS, sizeof(StripJob));
+  free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS + 1, sizeof(StripJob));
   for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
-  xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
+  xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 3, nullptr, 0);   // above the helper
+  // The helper needs the kept icons and blips: without them a strip works things out again, which both cores cannot share.
+  if (radar.cache && icons_ok) xTaskCreatePinnedToCore(helperTask, "draw2", 8192, nullptr, 2, &helper, 0);   // above the feed: sharing evenly with it made frames wait during a fetch
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
   drawFrame(!live_mode);
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
