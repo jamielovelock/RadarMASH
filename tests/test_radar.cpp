@@ -650,3 +650,56 @@ TEST(drawing_only_what_changed_gives_the_same_picture) {
   screen.frame(*r); screen.frame(*r);
   CHECK(screen.drawn == 0);                               // nothing moved: nothing drawn
 }
+
+// The light on aircraft and their labels has its edge on the sweep line itself.
+TEST(sweep_lights_exactly_what_it_has_passed) {
+  auto r = blankRadar();
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  r->cache = cache.get();
+  r->set.auto_cycle = false; r->set.trails = false; r->set.rings = false; r->set.sweep = true; r->set.fade = true;
+  demoTraffic(*r, 0);
+  int parted = 0;
+  for (uint32_t t = 0; t < 4000; t += 17) {
+    r->tick(t); r->selected = -1; r->prepare();
+    Pixels whole = renderWhole(*r);
+    CHECK(whole == renderInBands(*r, 40));
+    for (int i = 0; i < r->count; i++) {
+      const Blip &b = cache->blips[i];
+      if (!b.shown || !b.label.split) continue;
+      parted++;
+      const double s = r->sweep_deg * 3.14159265358979 / 180, sx = sin(s), sy = -cos(s);
+      const Aircraft &a = r->ac[i];
+      for (int y = a.label_y; y < a.label_y + 12; y++)
+        for (int x = a.label_x; x < a.label_x + Canvas::textWidth(a.callsign, 2); x++) {
+          if (whole[y * SCREEN_W + x] != b.label.dark) continue;
+          CHECK(sx * (y - CENTRE) - sy * (x - CENTRE) > -0.01);      // dark only where the line has yet to come
+        }
+    }
+  }
+  CHECK(parted > 20);
+}
+
+TEST(light_runs_on_evenly_as_the_line_comes_and_goes) {
+  auto r = blankRadar();
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  r->cache = cache.get(); r->set.auto_cycle = false;
+  demoTraffic(*r, 0);
+  std::vector<int> lit(r->count, -1), dark(r->count, -1);
+  std::vector<bool> was(r->count, false);
+  auto green = [](Color c) { return (int)(c >> 5 & 63); };
+  int crossings = 0;
+  for (uint32_t t = 0; t < 8000; t += 4) {
+    r->tick(t); r->selected = -1; r->prepare(); renderWhole(*r);
+    for (int i = 0; i < r->count; i++) {
+      const Blip &b = cache->blips[i];
+      if (!b.shown) continue;
+      const int l = green(b.label.col), d = b.label.split ? green(b.label.dark) : l;
+      if (lit[i] >= 0) {
+        if (b.label.split && !was[i]) { crossings++; CHECK(abs(d - dark[i]) <= 1); }   // the line arrives: what it has yet to reach stays
+        else CHECK(abs(l - lit[i]) <= 1 );                                             // it leaves: what it has passed stays
+      }
+      lit[i] = l; dark[i] = d; was[i] = b.label.split;
+    }
+  }
+  CHECK(crossings > 5);
+}

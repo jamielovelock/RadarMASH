@@ -109,11 +109,15 @@ extern uint32_t plan_layout_cy, plan_work_cy;                     // and on plac
 extern uint32_t draw_trail_cy, draw_icon_cy, draw_label_cy;      // and in the strips on aircraft trails, icons, and labels or the tag
 extern bool scope_fuse;                                              // /bench?fuse=0 draws the background in two passes, as before
 
+// The light on a shape: one colour, or two while the sweep line is over it (see Split).
+struct Ink { Color col, dark; bool split; };
+
 // What is worked out about an aircraft for a frame, whichever strip is being drawn.
 struct Blip {
   float x, y;                              // where it is on the screen
   bool shown;                              // false if it is outside the outer ring
-  Color col, label, level;                 // icon, callsign and altitude, faded as the sweep has it
+  Ink col, label, level, trail;            // icon, callsign, altitude and trail, faded as the sweep has it
+  bool trail_apart;                        // the trail goes round the centre: each piece of it has its own light
   uint8_t trail_n;                         // points of its trail on the screen, the aircraft itself not counted
   float trail_x[TRAIL_POINTS], trail_y[TRAIL_POINTS];
   int16_t tx0, ty0, tx1, ty1;              // the trail stays within these corners (inclusive)
@@ -139,6 +143,8 @@ constexpr float AUTO_RANGE_MAX_KM = 80;   // how far out "the range follows the 
 
 struct PageData;                          // see pages.h
 
+struct Sweep;
+
 struct Radar {
   Settings set;
   double home_lat = 0, home_lon = 0;
@@ -161,7 +167,8 @@ struct Radar {
   float sweep_deg = 0;        // current sweep bearing
   uint32_t now_ms = 0, last_cycle_ms = 0;
 
-  void tick(uint32_t now_ms);                   // advance the sweep, the auto-cycle and live aircraft between updates
+  void tick(uint32_t now_ms, uint32_t ahead_us = 0);   // ahead_us: how long after now_ms the frame is seen, for the sweep
+                  // advance the sweep, the auto-cycle and live aircraft between updates
   // Take a fresh list from the feed (it is modified). Trails, routes and the highlight carry over by hex address.
   void update(Aircraft *fresh, int n, uint32_t now_ms);
   void shortPress();                            // highlight the next aircraft in view
@@ -174,7 +181,7 @@ struct Radar {
   bool project(const Aircraft &a, float &x, float &y) const;   // false if outside the outer ring
 
 private:
-  void workOut(const Aircraft &a, bool sel, Blip &b) const;
+  void workOut(const Aircraft &a, bool sel, const Sweep &sweep, Blip &b) const;
   void layoutLabels() const;                    // decides where every label and the tag box go, once per frame
   uint32_t range_auto_ms_ = 0;
   mutable uint32_t layout_key_ = 0;

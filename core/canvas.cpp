@@ -138,7 +138,7 @@ HOT void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha
   int xs = clampInt(floorf(xa + 0.5f), -1, SCREEN_W), xe = clampInt(floorf(xb + 0.5f), -1, SCREEN_W);
   float y = ya + grad * (xs - xa);
   // the same pixels as blend() would give, written straight into this strip's rows
-  auto put = [c](uint16_t *p, int a) { if (a > 0) *p = a >= 255 ? c : mix(*p, c, a); };
+  auto put = [this, c](uint16_t *p, int a, int px, int py) { if (a > 0) { const Color k = at(px, py, c); *p = a >= 255 ? k : mix(*p, k, a); } };
   const int top = y0, end = y0 + rows;
   for (int x = xs; x <= xe; x++, y += grad) {
     if (!(y > -2.0f && y < SCREEN_W + 1.0f)) continue;
@@ -148,11 +148,11 @@ HOT void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha
     int a0 = div255((255 - a) * alpha), a1 = div255(a * alpha);
     if (steep) {
       uint16_t *r = row(x);
-      if (yi >= 0 && yi < SCREEN_W) put(r + yi, a0);
-      if (yi + 1 >= 0 && yi + 1 < SCREEN_W) put(r + yi + 1, a1);
+      if (yi >= 0 && yi < SCREEN_W) put(r + yi, a0, yi, x);
+      if (yi + 1 >= 0 && yi + 1 < SCREEN_W) put(r + yi + 1, a1, yi + 1, x);
     } else if (x >= 0 && x < SCREEN_W) {
-      if (yi >= top) put(row(yi) + x, a0);
-      if (yi + 1 < end) put(row(yi + 1) + x, a1);
+      if (yi >= top) put(row(yi) + x, a0, x, yi);
+      if (yi + 1 < end) put(row(yi + 1) + x, a1, x, yi + 1);
     }
   }
 }
@@ -279,6 +279,16 @@ HOT static void drawGlyph(Canvas &c, const FontFace *f, const Glyph &g, int x, i
   }
 }
 
+// The same pixel by pixel, for the few letters the sweep line is over.
+static void drawGlyphSplit(Canvas &c, const FontFace *f, const Glyph &g, int x, int y, Color col) {
+  const int stride = (g.w + 1) / 2;
+  for (int row = 0; row < f->height; row++) {
+    if (!c.hasRow(y + row)) continue;
+    const uint8_t *bits = f->data + g.offset + row * stride;
+    for (int i = 0; i < g.w; i++) c.blend(x + g.left + i, y + row, col, ((i & 1) ? bits[i >> 1] & 15 : bits[i >> 1] >> 4) * 17);
+  }
+}
+
 // The same glyphs decoded once into runs, so drawing skips blank pixels and the 4-bit unpacking. Per row: count, start,
 // then a byte a pixel (zeros only in short gaps); a count of 0 ends the row. Built per face on first use.
 int glyph_mode = 2;                                                // 0 packed bitmaps, 1 runs, 2 runs with the 5-bit blend
@@ -402,7 +412,8 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
       const Glyph &g = glyphFor(f, (unsigned char)*s);
       const int gx = x + g.left;
       if (g.w && gx + g.w > 0 && gx < SCREEN_W && !(plan && !plan->hits(gx, top, gx + g.w - 1, bottom))) {
-        if (fr && gx >= 0 && gx + g.w <= SCREEN_W) {               // runs for a whole letter; one the screen edge cuts the old way
+        if (split) drawGlyphSplit(*this, f, g, x, y, c);
+        else if (fr && gx >= 0 && gx + g.w <= SCREEN_W) {               // runs for a whole letter; one the screen edge cuts the old way
           if (five) drawGlyphRuns5(*this, *fr, (int)(&g - f->glyphs), gx, y, c, ink5);
           else drawGlyphRuns(*this, *fr, (int)(&g - f->glyphs), gx, y, ink);
         } else drawGlyph(*this, f, g, x, y, ink);
@@ -429,7 +440,7 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
           if (!(g[col] & mask)) continue;
           int px = x + col * scale;
           for (int sx = 0; sx < scale; sx++, px++)
-            if (px >= 0 && px < SCREEN_W) r[px] = c;
+            if (px >= 0 && px < SCREEN_W) r[px] = at(px, py, c);
         }
       }
     }

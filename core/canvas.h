@@ -68,11 +68,22 @@ struct CellPlan {
   bool hits(int x0, int y0, int x1, int y1) const;              // does anything within these corners have to be drawn?
 };
 
+// While the sweep line is over a shape, the shape has two colours: its own where the line has passed, `dark` where it has
+// yet to. (sx, sy) is the unit vector along the line from the centre.
+struct Split {
+  float sx, sy;
+  Color dark;
+  bool ahead(int x, int y) const { return sx * (y - CENTRE) - sy * (x - CENTRE) > 0; }
+};
+
 struct Canvas {
   uint16_t *px = nullptr;                 // SCREEN_W * rows pixels
   int y0 = 0, rows = 0;
   CellPlan *record = nullptr;             // set for the first pass: note the shapes, draw nothing (px is not used)
   const CellPlan *plan = nullptr;         // set when drawing only the cells that need it; the others are left as rubbish
+
+  const Split *split = nullptr;           // set while drawing a shape the sweep line is over (lines, discs, text and blend)
+  Color at(int x, int y, Color c) const { return __builtin_expect(split != nullptr, 0) && split->ahead(x, y) ? split->dark : c; }
 
   Canvas(uint16_t *buf, int band_y0, int band_rows) : px(buf), y0(band_y0), rows(band_rows) {}
 
@@ -82,7 +93,11 @@ struct Canvas {
   // Every shape asks this first, with the corners it stays within (inclusive) and a checksum of all that decides how it
   // looks. True if there is nothing to draw: it has been recorded instead, or it only touches cells that are unchanged.
   bool skip(int x0, int top, int x1, int bottom, uint32_t h) const {
-    if (record) { record->touch(x0, top, x1, bottom, h); return true; }
+    if (record) {
+      if (split) h = mixFloat(mixFloat(mixIn(h, split->dark), split->sx), split->sy);
+      record->touch(x0, top, x1, bottom, h);
+      return true;
+    }
     return plan && !plan->hits(x0, top < y0 ? y0 : top, x1, bottom >= y0 + rows ? y0 + rows - 1 : bottom);
   }
 
@@ -94,6 +109,7 @@ struct Canvas {
     if (record) { if (alpha > 0) skip(x, y, x, y, mixIn(mixIn(2, c), (uint32_t)alpha)); return; }
     if (alpha <= 0 || x < 0 || x >= SCREEN_W || !hasRow(y)) return;
     uint16_t *p = row(y) + x;
+    c = at(x, y, c);
     *p = alpha >= 255 ? c : mix(*p, c, alpha);
   }
   void fill(Color c);

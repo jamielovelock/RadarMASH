@@ -136,7 +136,7 @@ float Radar::feedRangeKm() const {
   return set.auto_range && !pin_hex[0] && range_km < AUTO_RANGE_MAX_KM ? AUTO_RANGE_MAX_KM : range_km;
 }
 
-void Radar::tick(uint32_t t) {
+void Radar::tick(uint32_t t, uint32_t ahead_us) {
   now_ms = t;
   // Between updates, carry each live aircraft on along its track so it glides instead of jumping. Capped, so an
   // aircraft whose reports stop does not sail away for ever.
@@ -152,7 +152,7 @@ void Radar::tick(uint32_t t) {
     a.lon = a.fix_lon + sin(tr) * km / kx;
   }
   const uint32_t period = (uint32_t)(set.sweep_seconds < 1 ? 1 : set.sweep_seconds) * 1000u;
-  sweep_deg = (float)(t % period) * 360.0f / (float)period;
+  sweep_deg = fmodf(((float)(t % period) + ahead_us * 0.001f) * 360.0f / (float)period, 360.0f);
   float x, y;
   if (pin_hex[0]) {                                                  // held on one aircraft: no cycling
     selected = -1;
@@ -539,24 +539,63 @@ static void drawIcon(Canvas &c, Shape shape, float x, float y, float track_deg, 
   }
 }
 
-static void drawTrail(Canvas &c, const Blip &b) {
-  float px = b.x, py = b.y;
-  for (int i = 0; i < b.trail_n; i++) {
-    c.line(px, py, b.trail_x[i], b.trail_y[i], b.col, 200 - i * 190 / TRAIL_POINTS);   // fades with age
-    px = b.trail_x[i]; py = b.trail_y[i];
-  }
-}
-
 // Scale a colour's brightness, 0..1.
 static inline Color dim(Color c, float f) {
   return (Color)(((int)((c >> 11) * f) << 11) | ((int)(((c >> 5) & 63) * f) << 5) | (int)((c & 31) * f));
 }
 
-// How bright an aircraft is: full as the sweep crosses it, falling away until the sweep comes round again.
-static float sweepFade(float x, float y, float sweep_deg) {
-  float bearing = fastAtan2(x - CENTRE, -(y - CENTRE)) * 180.0f / PI_F;
-  float behind = fmodf(sweep_deg - bearing + 720.0f, 360.0f);
-  return 1.0f - 0.7f * behind / 360.0f;
+// How bright something is: full as the sweep crosses it, falling away until the sweep comes round again.
+struct Sweep {
+  float deg, sx, sy;                                       // its bearing, and the unit vector along the line
+  explicit Sweep(float d) : deg(d), sx(sinf(d * PI_F / 180.0f)), sy(-cosf(d * PI_F / 180.0f)) {}
+};
+static inline float fadeAt(float behind) { return 1.0f - behind * (0.7f / 360.0f); }
+static float degreesBehind(const Sweep &s, float x, float y) {   // 0 to 360
+  float d = s.deg - fastAtan2(x - CENTRE, -(y - CENTRE)) * (180.0f / PI_F);
+  while (d < 0) d += 360.0f;
+  while (d >= 360.0f) d -= 360.0f;
+  return d;
+}
+// Does the line cross this box? Not if the centre is in the box: the line then always does, and parts it nowhere useful.
+static bool lineOver(const Sweep &s, float x0, float y0, float x1, float y1) {
+  x0 -= CENTRE; x1 -= CENTRE; y0 -= CENTRE; y1 -= CENTRE;
+  if (fabsf(s.sx * (y0 + y1) - s.sy * (x0 + x1)) > fabsf(s.sx) * (y1 - y0) + fabsf(s.sy) * (x1 - x0)) return false;   // nearly always: all to one side
+  if (x0 <= 0 && x1 >= 0 && y0 <= 0 && y1 >= 0) return false;
+  float from = 0, to = RADAR_RADIUS + 1;
+  for (int k = 0; k < 2; k++) {
+    const float d = k ? s.sy : s.sx, lo = k ? y0 : x0, hi = k ? y1 : x1;
+    if (fabsf(d) < 1e-5f) { if (lo > 0 || hi < 0) return false; continue; }
+    const float a = lo / d, b = hi / d;
+    from = fmaxf(from, fminf(a, b)); to = fminf(to, fmaxf(a, b));
+  }
+  return from <= to;
+}
+// How bright a box is where the line has passed and where it has yet to. Both run on evenly as the line comes and goes.
+struct Light { float lit, dark; bool split; };
+static Light lightOn(const Sweep &s, float x0, float y0, float x1, float y1) {
+  float behind = degreesBehind(s, (x0 + x1) / 2, (y0 + y1) / 2);
+  if (!lineOver(s, x0, y0, x1, y1)) return Light{fadeAt(behind), 0, false};
+  if (behind > 180) return Light{1, fadeAt(behind), true};           // the middle has yet to be reached
+  return Light{fadeAt(behind), fadeAt(360), true};
+}
+static Ink inked(Color c, const Light &l) { return Ink{dim(c, l.lit), l.split ? dim(c, l.dark) : (Color)0, l.split}; }
+
+// Draws with an ink's two colours for as long as it lives.
+struct Inking {
+  Canvas &c; Split s;
+  Inking(Canvas &canvas, const Sweep &sweep, const Ink &ink) : c(canvas), s{sweep.sx, sweep.sy, ink.dark} { c.split = ink.split ? &s : nullptr; }
+  ~Inking() { c.split = nullptr; }
+};
+
+static void drawTrail(Canvas &c, const Sweep &sweep, const Blip &b) {
+  float px = b.x, py = b.y;
+  for (int i = 0; i < b.trail_n; i++) {
+    const float x = b.trail_x[i], y = b.trail_y[i];
+    const Ink ink = b.trail_apart ? inked(b.trail.col, lightOn(sweep, fminf(px, x) - 1, fminf(py, y) - 1, fmaxf(px, x) + 1, fmaxf(py, y) + 1)) : b.trail;
+    Inking with(c, sweep, ink);
+    c.line(px, py, x, y, ink.col, 200 - i * 190 / TRAIL_POINTS);     // fades with age
+    px = x; py = y;
+  }
 }
 
 // ---- labels and the tag box ----
@@ -707,16 +746,12 @@ static void drawTag(Canvas &c, const Settings &set, const Aircraft &a, int bx, i
 }
 
 // Everything about an aircraft that is the same for every strip of a frame. The labels must have been placed.
-void Radar::workOut(const Aircraft &a, bool sel, Blip &b) const {
+void Radar::workOut(const Aircraft &a, bool sel, const Sweep &sweep, Blip &b) const {
   b.shown = project(a, b.x, b.y);
   if (!b.shown) return;
   const bool emerg = isEmergencySquawk(a.squawk);                    // in distress: red, never faded, with a pulsing ring
-  b.col = emerg ? COL_EMERG : sel ? COL_SEL : a.shape == Shape::Military ? COL_MIL : COL_BLIP;
-  b.label = COL_LABEL; b.level = COL_TEXT_DIM;
-  if (set.fade && set.sweep && !sel && !emerg) {                     // the highlighted aircraft always stays bright
-    const float f = sweepFade(b.x, b.y, sweep_deg);
-    b.col = dim(b.col, f); b.label = dim(b.label, f); b.level = dim(b.level, f);
-  }
+  const Color col = emerg ? COL_EMERG : sel ? COL_SEL : a.shape == Shape::Military ? COL_MIL : COL_BLIP;
+  const bool fades = set.fade && set.sweep && !sel && !emerg;        // the highlighted aircraft always stays bright
   const int x = (int)b.x, y = (int)b.y;
   int x0 = x, y0 = y, x1 = x, y1 = y;
   auto hold = [&](int ax, int ay, int bx, int by) {
@@ -735,6 +770,19 @@ void Radar::workOut(const Aircraft &a, bool sel, Blip &b) const {
     b.trail_x[b.trail_n] = tx; b.trail_y[b.trail_n++] = ty;
     hold((int)tx, (int)ty, (int)tx, (int)ty);
   }
+  const Light full{1, 0, false};
+  Light icon = full, text = full, trail = full;
+  b.trail_apart = false;
+  if (fades) {
+    icon = lightOn(sweep, b.x - 13, b.y - 13, b.x + 13, b.y + 13);
+    b.trail_apart = x0 <= CENTRE && x1 >= CENTRE && y0 <= CENTRE && y1 >= CENTRE;
+    if (!b.trail_apart) trail = lightOn(sweep, x0 - 1, y0 - 1, x1 + 1, y1 + 1);
+    float lx0 = a.label_x, ly0 = a.label_y, lx1 = lx0 + Canvas::textWidth(a.callsign, 2), ly1 = ly0 + lineHeight(2);
+    if (set.altitude) { lx1 = fmaxf(lx1, lx0 + Canvas::textWidth("00000", 1)); ly1 += 2 + lineHeight(1); }
+    if (a.label_slot >= 2) { lx0 = fminf(lx0, b.x); ly0 = fminf(ly0, b.y); lx1 = fmaxf(lx1, b.x); ly1 = fmaxf(ly1, b.y); }   // the tick to its aircraft
+    text = lightOn(sweep, lx0, ly0, lx1, ly1);
+  }
+  b.col = inked(col, icon); b.label = inked(COL_LABEL, text); b.level = inked(COL_TEXT_DIM, text); b.trail = inked(col, trail);
   b.tx0 = (int16_t)(x0 - 4); b.ty0 = (int16_t)(y0 - 4); b.tx1 = (int16_t)(x1 + 5); b.ty1 = (int16_t)(y1 + 5);   // room for soft edges
   x0 = x - 32; y0 = y - 32; x1 = x + 33; y1 = y + 33;                // the widest thing round an aircraft is the distress ring
   if (sel && set.tag && tag_w_ > 0) hold(tag_x_, tag_y_, tag_x_ + tag_w_, tag_y_ + tag_h_);
@@ -757,18 +805,17 @@ static void fmt03(char *out, int v) {
   *out = 0;
 }
 
-HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, const Logo *logo) {
+HOT static void drawAircraft(Canvas &c, const Radar &r, const Sweep &sweep, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, const Logo *logo) {
   // Drawing only what changed: pass over an aircraft that has nothing in the cells this strip needs.
   uint32_t t = CYCLES();                                             // speed test: where strip time goes
   auto lap = [&](uint32_t &acc) { const uint32_t n = CYCLES(); if (!c.record) ADD(acc, n - t); t = n; };
-  if (b.trail_n && !(c.plan && c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0))) drawTrail(c, b);
+  if (b.trail_n && !(c.plan && c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0))) drawTrail(c, sweep, b);
   lap(draw_trail_cy);
   if (c.plan ? c.skip(b.x0, b.y0, b.x1, b.y1, 0) : b.y1 < c.y0 || b.y0 >= c.y0 + c.rows) return;
   const Settings &set = r.set;
   const bool emerg = isEmergencySquawk(a.squawk);
   const float x = b.x, y = b.y;
-  const Color col = b.col, label = b.label, level = b.level;
-  drawIcon(c, set.shapes ? a.shape : Shape::Unknown, x, y, a.track_deg, col);
+  { Inking with(c, sweep, b.col); drawIcon(c, set.shapes ? a.shape : Shape::Unknown, x, y, a.track_deg, b.col.col); }
   if (sel) c.ring(x, y, 17, COL_SEL);
   if (emerg) c.ring(x, y, 20.0f + (float)(r.now_ms % 1000) * 0.008f, COL_EMERG);
   lap(draw_icon_cy);
@@ -776,17 +823,20 @@ HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const
   if (sel && set.tag && tag[2] > 0) { drawTag(c, set, a, tag[0], tag[1], tag[2], tag[3], logo); return; }
   if (!set.labels && !sel) return;
   const int h2 = lineHeight(2);
+  { Inking with(c, sweep, b.label);
   if (a.label_slot >= 2) {                                           // moved away from its aircraft: a short tick ties them together
     float x1 = a.label_x + Canvas::textWidth(a.callsign, 2), y1 = a.label_y + h2 + (set.altitude ? 2 + lineHeight(1) : 0);
     float lx = x < a.label_x ? a.label_x : x > x1 ? x1 : x, ly = y < a.label_y ? a.label_y : y > y1 ? y1 : y;   // nearest point of the label
-    c.line(x, y, lx, ly, label, 110);
+    c.line(x, y, lx, ly, b.label.col, 110);
   }
-  c.text(a.label_x, a.label_y, a.callsign, 2, sel ? COL_SEL : label);
+  c.text(a.label_x, a.label_y, a.callsign, 2, sel ? COL_SEL : b.label.col);
+  }
   if (set.altitude) {
     char fl[12];                                                     // room for any int, however odd the data
     if (set.metric) snprintf(fl, sizeof fl, "%dm", altitudeMeters(a.alt_ft));
     else fmt03(fl, a.alt_ft / 100);
-    c.text(a.label_x, a.label_y + h2 + 2, emerg ? a.squawk : fl, 1, emerg ? COL_EMERG : level);
+    Inking with(c, sweep, b.level);
+    c.text(a.label_x, a.label_y + h2 + 2, emerg ? a.squawk : fl, 1, emerg ? COL_EMERG : b.level.col);
   }
 }
 
@@ -860,17 +910,18 @@ HOT void Radar::draw(Canvas &c) const {
   // A strip drawn to a plan comes after a first pass over the very same frame, which has worked all this out already.
   const bool worked_out = c.plan && cache;
   if (!worked_out) { const uint32_t t = CYCLES(); layoutLabels(); plan_layout_cy += CYCLES() - t; }
+  const Sweep sweep(sweep_deg);
   Blip own;                                                          // without the cache there is nowhere to keep them
   auto blip = [&](int i) -> const Blip & {
     Blip &b = cache ? cache->blips[i] : own;
-    if (!worked_out) { const uint32_t t = CYCLES(); workOut(ac[i], i == selected, b); plan_work_cy += CYCLES() - t; }
+    if (!worked_out) { const uint32_t t = CYCLES(); workOut(ac[i], i == selected, sweep, b); plan_work_cy += CYCLES() - t; }
     return b;
   };
   const int16_t tag[4] = {tag_x_, tag_y_, tag_w_, tag_h_};
   for (int i = 0; i < count; i++) {
     if (i == selected) continue;
     const Blip &b = blip(i);
-    if (b.shown) drawAircraft(c, *this, ac[i], b, false, tag, nullptr);
+    if (b.shown) drawAircraft(c, *this, sweep, ac[i], b, false, tag, nullptr);
   }
   c.disc(CENTRE, CENTRE, 2.5f, COL_SWEEP);
   drawClock(c, *this);
@@ -878,7 +929,7 @@ HOT void Radar::draw(Canvas &c) const {
     const Blip &b = blip(selected);
     if (b.shown) {
       if (set.card) drawCard(c, set, ac[selected], b.y > CENTRE, tag_logo_);
-      drawAircraft(c, *this, ac[selected], b, true, tag, tag_logo_);
+      drawAircraft(c, *this, sweep, ac[selected], b, true, tag, tag_logo_);
     }
   }
   drawNotice(c, *this);

@@ -26,6 +26,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <driver/gpio_filter.h>
 #include <driver/spi_master.h>
 #include <hal/spi_ll.h>
 #include <soc/gpio_struct.h>
@@ -51,6 +52,7 @@
 #include "panel_init.h"
 #include "pages.h"
 #include "radar.h"
+#include "refresh_clock.h"
 #include "wifi_html.h"
 #if __has_include("secrets.h")
 #include "secrets.h"                                 // optional: Wi-Fi details for a development build
@@ -382,9 +384,72 @@ static void renderFrame() {
   frames++; perf_frames++;
 }
 
+// ---- the panel's refreshes ----
+// The panel tells when it starts to show a picture, on a pin of its own: 58 or 59 times a second, each unit a little
+// different. Frames keep to that and the sweep moves by whole refreshes, so its steps are all alike. Without the signal
+// the pace is kept by the clock.
+static const int PIN_TE = 15;
+static RefreshClock beat;
+static portMUX_TYPE beat_mu = portMUX_INITIALIZER_UNLOCKED;
+static void IRAM_ATTR onRefresh() {
+  const uint32_t now = micros();
+  for (int i = 0, low = 0; i < 40; i++) {                  // other wires set the pin off too, for less than the 0.2 ms it lasts
+    if (!(GPIO.in >> PIN_TE & 1) && ++low > 8) return;
+    delayMicroseconds(1);
+  }
+  portENTER_CRITICAL_ISR(&beat_mu); beat.edge(now); portEXIT_CRITICAL_ISR(&beat_mu);
+}
+static void beatBegin() {
+  pinMode(PIN_TE, INPUT);
+  gpio_pin_glitch_filter_config_t calm = {};
+  calm.clk_src = GLITCH_FILTER_CLK_SRC_DEFAULT; calm.gpio_num = (gpio_num_t)PIN_TE;
+  gpio_glitch_filter_handle_t filter;
+  if (gpio_new_pin_glitch_filter(&calm, &filter) == ESP_OK) gpio_glitch_filter_enable(filter);
+  attachInterrupt(PIN_TE, onRefresh, RISING);
+}
+struct Beat { uint32_t count, since, period; bool on; };   // refreshes so far, and microseconds into this one
+static Beat beatNow() {
+  portENTER_CRITICAL(&beat_mu);
+  const uint32_t now = micros();
+  beat.run(now);                                           // runs on by itself where there is no signal
+  const int32_t since = (int32_t)(now - beat.base);
+  const Beat b{beat.count, since > 0 ? (uint32_t)since : 0, beat.period, beat.good(now)};
+  portEXIT_CRITICAL(&beat_mu);
+  return b;
+}
+
+static const uint32_t PACE_SLACK = 80;                     // how late a frame may start and still count as on time, percent of a refresh
+static uint32_t pace_steps[4] = {}, pace_busy = 0, pace_worst = 0, pace_n = 0;   // frames by refreshes moved on (3: more); time a frame takes
+
+// Waits until the next frame is due, and returns how many microseconds from now it will be seen. A frame that runs over is made up for by
+// starting the next one straight away: only when that is not enough is a refresh missed out.
+static uint32_t nextFrame() {
+  static uint32_t target = 0, left_at = 0;
+  const uint32_t busy = micros() - left_at;
+  if (left_at) { pace_busy += busy; pace_worst = max(pace_worst, busy); pace_n++; }
+  Beat b = beatNow();
+  uint32_t next = target + 1;
+  const int32_t wait = (int32_t)(next - 1 - b.count);
+  if (wait > 3 || wait < -3) next = b.count + 1;           // a long stop, or the first frame
+  else if (wait > 0) {
+    while ((b = beatNow(), (int32_t)(next - 1 - b.count) > 0)) {
+      const uint32_t left = b.period - min(b.since, b.period);
+      if (left > 2500) vTaskDelay(pdMS_TO_TICKS((left - 1500) / 1000));
+    }
+  } else while ((int32_t)(b.count + 1 - next) * (int32_t)b.period + (int32_t)b.since > (int32_t)(b.period * PACE_SLACK / 100)) next++;
+  pace_steps[min<uint32_t>(next - target, 3)]++;
+  target = next;
+  left_at = micros();
+  b = beatNow();
+  const int32_t ahead = (int32_t)(next - b.count) * (int32_t)b.period - (int32_t)b.since;
+  return ahead > 0 ? (uint32_t)ahead : 0;
+}
+
 static void drawFrame(bool demo) {
   static uint32_t last_start = 0;
-  uint32_t t0 = millis();
+  const uint32_t ahead_us = nextFrame();
+  const uint64_t now_us = (uint64_t)esp_timer_get_time();
+  const uint32_t t0 = (uint32_t)(now_us / 1000);
   frame_ms = t0 - last_start; last_start = t0;             // time from one frame to the next, sending included
   Lock lock;
   if (demo) {
@@ -398,7 +463,7 @@ static void drawFrame(bool demo) {
   pages.utc_offset_min = clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min;
   radar.clock_min = (int16_t)clockMinutes((long long)time(nullptr), clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min);
   radar.clock_utc = clock_auto && !zone_known;       // zone not found yet: UTC, marked Z
-  radar.tick(t0);
+  radar.tick(t0, ahead_us + (uint32_t)(now_us % 1000));
   renderFrame();
 }
 
@@ -1750,6 +1815,17 @@ static void hPerf() {
   server.send(200, "application/json", j);
 }
 
+// How evenly frames follow the panel, since the last call.
+static void hPace() {
+  const Beat b = beatNow();
+  String j = "{\"signal\":" + String(b.on) +
+             ",\"refresh_us\":" + String(b.period) + ",\"strays\":" + String(beat.strays) + ",\"jumps\":" + String(beat.jumps) + ",\"planes\":" + String(radar.count) +
+             ",\"frames\":" + String(pace_n) + ",\"one\":" + String(pace_steps[1]) + ",\"two\":" + String(pace_steps[2]) + ",\"more\":" + String(pace_steps[3]) +
+             ",\"busy_us\":" + String(pace_busy / max<uint32_t>(1, pace_n)) + ",\"worst_us\":" + String(pace_worst) + "}";
+  memset(pace_steps, 0, sizeof pace_steps); pace_busy = pace_worst = pace_n = 0;
+  server.send(200, "application/json", j);
+}
+
 // A repeatable speed test: made-up skies (see bench.h) drawn flat out, so every run draws the same frames and two builds
 // can be compared. ?scene= picks one; without it all are run, which takes about half a minute. For each:
 //   fps, slow_fps   the average, and the average of the slowest twentieth of the frames: how much it stutters
@@ -2069,6 +2145,7 @@ void setup() {
   else { WiFi.begin(WIFI_SSID, WIFI_PASS); have_wifi = true; }   // development build with details compiled in
 #endif
 
+  beatBegin();
   if (cold) { delay(300); panelInit(true); }                   // (before the sender task: nothing else is on the wire yet)
   free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS + 1, sizeof(StripJob));
   for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
@@ -2159,6 +2236,7 @@ void setup() {
   server.on("/reboot", KEYED(hReboot));
   server.on("/perf", hPerf);
   server.on("/bench", KEYED(hBench));
+  server.on("/pace", KEYED(hPace));
   server.on("/psramtest", KEYED(hPsramTest));
   server.on("/tlstest", KEYED(hTlsTest));
   server.on("/panel", KEYED(hPanel));
