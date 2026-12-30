@@ -423,6 +423,9 @@ TEST(labels_keep_clear_of_the_tag_box) {
   CHECK(whole == renderInBands(*r, 40));
 }
 
+// A new still background is drawn over several frames.
+static void prepareAll(Radar &r) { do r.prepare(); while (r.cache->next_key); }
+
 TEST(cached_scope_matches_the_slow_way) {
   // The cache is a speed-up, not a different picture: every pixel must be within a shade of the uncached result.
   auto r = blankRadar();
@@ -435,7 +438,7 @@ TEST(cached_scope_matches_the_slow_way) {
       r->cache = nullptr;
       Pixels slow = renderWhole(*r);
       r->cache = cache.get();
-      r->prepare();
+      prepareAll(*r);
       Pixels fast = renderWhole(*r);
       int worst = 0;
       for (size_t i = 0; i < slow.size(); i++) {
@@ -469,7 +472,16 @@ TEST(cache_is_rebuilt_when_the_background_changes) {
   r->cache = cache.get();
   uint32_t before = cache->key;
   r->prepare();
+  CHECK(cache->key == before && cache->next_key);     // begun: the one before shows until the new one is whole
+  CHECK(renderWhole(*r) == with_rings);
+  prepareAll(*r);
   CHECK(cache->key != before);
+  ScopeCache *at_once = new ScopeCache();
+  r->cache = at_once;
+  r->prepare();
+  CHECK(memcmp(at_once->bg, cache->bg, sizeof cache->pictures[0]) == 0);
+  r->cache = cache.get();
+  delete at_once;
   CHECK(renderWhole(*r) != with_rings);
   r->prepare();                                       // nothing changed: key stays
   uint32_t same = cache->key;

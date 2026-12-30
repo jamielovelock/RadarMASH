@@ -259,6 +259,7 @@ static uint32_t scopeKey(const Radar &r, const MapImage *underlay) {
 }
 
 static const uint32_t *trailTable();
+static const int SCOPE_ROWS = 24;                                    // of a new still background, drawn each frame
 void Radar::prepare() {
   sweep_glow = set.sweep_glow / 100.0f;
   trailTable();                                                     // the trail length may have changed
@@ -273,12 +274,17 @@ void Radar::prepare() {
   }
   const MapImage *underlay = set.map && map && map->ready ? map : nullptr;
   uint32_t k = scopeKey(*this, underlay);
-  if (cache->valid && cache->key == k) return;
+  if (cache->valid && cache->key == k) { cache->next_key = 0; return; }
+  if (!cache->valid || cache->next_key != k) { cache->next_key = k; cache->next_rows = 0; }
+  // All of it at once held the sweep up. The one before stays until the new one is whole.
+  uint16_t *next = cache->pictures[cache->bg == cache->pictures[0]];
+  const int from = cache->next_rows, rows = cache->valid ? std::min(SCOPE_ROWS, SCREEN_H - from) : SCREEN_H;
   Settings still = set;
   still.sweep = false;
-  Canvas whole(cache->bg, 0, SCREEN_H);
-  drawScope(whole, still, 0, underlay);
-  cache->key = k; cache->valid = true;
+  Canvas part(next + from * SCREEN_W, from, rows);
+  drawScope(part, still, 0, underlay);
+  if ((cache->next_rows += rows) < SCREEN_H) return;
+  cache->bg = next; cache->key = k; cache->next_key = 0; cache->valid = true;
 }
 
 // What the sweep trail adds to a pixel, by how far behind the sweep it is in 1024ths of a circle. The last part of the
@@ -893,7 +899,8 @@ HOT void Radar::draw(Canvas &c) const {
     return;
   }
   const MapImage *underlay = set.map && map && map->ready ? map : nullptr;
-  if (cache && cache->valid && cache->key == scopeKey(*this, underlay)) drawScopeCached(c, *cache, set.sweep, sweep_deg);
+  const uint32_t k = cache && cache->valid ? scopeKey(*this, underlay) : 0;
+  if (k && (cache->key == k || cache->next_key == k)) drawScopeCached(c, *cache, set.sweep, sweep_deg);
   else drawScope(c, set, sweep_deg, underlay);
   if (underlay && map_credit[0]) c.textCentred(180, 337, map_credit, 1, rgb(150, 150, 150));
 

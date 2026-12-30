@@ -125,9 +125,12 @@ struct Blip {
 };
 
 struct ScopeCache {
-  uint16_t bg[SCREEN_W * SCREEN_H];        // the still background, ready to copy
+  uint16_t pictures[2][SCREEN_W * SCREEN_H];
+  uint16_t *bg = pictures[0];              // the still background, ready to copy; the other is where the next one is drawn
   uint16_t bearing[SCREEN_W * SCREEN_H];   // 0..65535 for 0..360 degrees clockwise from up
   uint32_t key = 0;                        // what bg was drawn for
+  uint32_t next_key = 0;                   // and what the next one is being drawn for, a few rows a frame; 0: none
+  int next_rows = 0;                       // how many it has
   bool valid = false, bearings_done = false;
   Blip blips[MAX_AIRCRAFT];                // filled in by a frame's first pass (see CellPlan) and used by every strip after it
 };

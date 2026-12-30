@@ -1063,7 +1063,7 @@ static void earlyMapTask(void *) {
 }
 
 // False if the map is being worked on already: ask again later. The caller holds the radar lock (or nothing else runs yet).
-static bool startEarlyMap() {
+static bool startEarlyMap(bool drawing) {
   if (!radar.set.map) return true;
   if (map_busy.exchange(true)) return false;
   int started = 0;
@@ -1073,7 +1073,7 @@ static bool startEarlyMap() {
     planMap(*early.plan, *map_back, radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
     if (early.plan->tiles() <= (int)(sizeof raw_tiles / sizeof raw_tiles[0])) {      // or one would push another out
       early.next = 0; early.failed = false; early.working = 2;
-      for (int core = 0; core < 2; core++) started += xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, 1, nullptr, core) == pdPASS;
+      for (int core = 0; core < 2; core++) started += xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, drawing && core ? 0 : 1, nullptr, core) == pdPASS;   // never in the way of the frames
       if (started == 1) { early.failed = true; if (--early.working == 0) started = 0; }
     }
   }
@@ -2122,7 +2122,7 @@ void setup() {
     uint8_t *icons = (uint8_t *)heap_caps_malloc(ICONS_KEPT * ICON_BYTES, MALLOC_CAP_SPIRAM);
     if (icons) { keepIconsIn(icons, ICONS_KEPT); icons_ok = true; }
   }
-  startEarlyMap();
+  startEarlyMap(false);
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
 
@@ -2269,7 +2269,7 @@ void loop() {
   if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }
 
   static float map_range = radar.range_km;
-  if (radar.range_km != map_range) { Lock lock; if (startEarlyMap()) map_range = radar.range_km; }
+  if (radar.range_km != map_range) { Lock lock; if (startEarlyMap(true)) map_range = radar.range_km; }
 
   drawFrame(!live_mode);
   if (still) delay(5);                                       // no sense racing round, keeping the feed from the radar lock
