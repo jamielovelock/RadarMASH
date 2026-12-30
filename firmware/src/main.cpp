@@ -1030,13 +1030,26 @@ struct EarlyMap {
   MapPlan *plan = nullptr;
   String key;
   SemaphoreHandle_t tiles_mu = nullptr;                          // the kept tiles, and reading them from flash
+  double lat, lon;
+  float range;
+  MapStyle style;
+  int detail;
+  bool drawing;                                                  // frames are being drawn meanwhile: keep out of their way
   std::atomic<int> next{0}, working{0};
   std::atomic<bool> failed{false};
 };
 static EarlyMap early;
 static const uint32_t EARLY_WAIT_MS = 1500;                      // since the start: no longer than this is the screen kept dark for it
 
-static void earlyMapTask(void *) {
+static void earlyMapTask(void *first) {
+  if (first) {                                                   // it plans the work, then has the other core join in
+    planMap(*early.plan, *map_back, early.lat, early.lon, early.range, early.style, early.detail);
+    if (early.plan->tiles() > (int)(sizeof raw_tiles / sizeof raw_tiles[0])) early.failed = true;      // or one would push another out
+    else {
+      early.working++;
+      if (xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, early.drawing ? 0 : 1, nullptr, 1) != pdPASS) early.working--;
+    }
+  }
   uint16_t *px = (uint16_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 2, MALLOC_CAP_SPIRAM);
   uint8_t *raw = (uint8_t *)heap_caps_malloc(QUICK_RAW_BYTES, MALLOC_CAP_SPIRAM);
   if (!px || !raw) early.failed = true;
@@ -1066,16 +1079,14 @@ static void earlyMapTask(void *) {
 static bool startEarlyMap(bool drawing) {
   if (!radar.set.map) return true;
   if (map_busy.exchange(true)) return false;
-  int started = 0;
+  bool started = false;
   if (!early.tiles_mu) early.tiles_mu = xSemaphoreCreateMutex();
   if (mapSetup() && early.tiles_mu && (early.key = wantedMap()) != map_built_for &&
       (early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr) {
-    planMap(*early.plan, *map_back, radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
-    if (early.plan->tiles() <= (int)(sizeof raw_tiles / sizeof raw_tiles[0])) {      // or one would push another out
-      early.next = 0; early.failed = false; early.working = 2;
-      for (int core = 0; core < 2; core++) started += xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, drawing && core ? 0 : 1, nullptr, core) == pdPASS;   // never in the way of the frames
-      if (started == 1) { early.failed = true; if (--early.working == 0) started = 0; }
-    }
+    early.lat = radar.home_lat; early.lon = radar.home_lon; early.range = radar.range_km;
+    early.style = radar.set.map_style; early.detail = radar.set.map_detail; early.drawing = drawing;
+    early.next = 0; early.failed = false; early.working = 1;
+    started = xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, &early, 1, nullptr, 0) == pdPASS;
   }
   if (!started) { heap_caps_free(early.plan); early.plan = nullptr; map_busy = false; }
   return true;
@@ -1776,21 +1787,34 @@ static size_t currentConfigJson(char *buf, size_t n, bool for_saving = false) { 
   if (!watch.away) cfg.range_km = radar.range_km;        // (the range while away at an emergency is not the user's choice)
   return configToJson(cfg, buf, n, for_saving);          // only the saved copy holds the control key
 }
+static uint32_t saved_sum = 0;
+static float saved_range = 0, saved_own = 0;             // the range in the saved settings, and the one kept by itself, which counts
+static uint32_t sumOf(const char *p, size_t n) { uint32_t h = 2166136261u; while (n--) h = (h ^ (uint8_t)*p++) * 16777619u; return h; }
 static void saveConfigIfDue() {
   if (!cfg_dirty || millis() - cfg_dirty_ms < 3000) return;
   char buf[CONFIG_JSON_MAX];
   size_t n;
-  { Lock lock; n = currentConfigJson(buf, sizeof buf, true); }
-  static uint32_t saved_sum = 0;                         // nothing changed (a page switch, say): spare the flash a write
-  uint32_t sum = 2166136261u;
-  for (size_t i = 0; i < n; i++) sum = (sum ^ (uint8_t)buf[i]) * 16777619u;
+  float range;
+  {
+    Lock lock;
+    currentConfigJson(buf, sizeof buf, true);
+    range = cfg.range_km; cfg.range_km = saved_range;    // the range has a place of its own: saving everything takes 65 ms, and the sweep stops for it
+    n = configToJson(cfg, buf, sizeof buf, true);
+    cfg.range_km = range;
+  }
+  const uint32_t sum = sumOf(buf, n);                    // nothing changed (a page switch, say): spare the flash a write
   if (n && sum != saved_sum) { prefs.putString("config", buf); saved_sum = sum; }
+  if (range != saved_own) { prefs.putFloat("range", range); saved_own = range; }
   cfg_dirty = false;
 }
 static void loadConfig() {
   prefs.begin("radarmash", false);
   String saved = prefs.getString("config", "");
   if (saved.length()) configFromJson(saved.c_str(), saved.length(), cfg);
+  saved_sum = sumOf(saved.c_str(), saved.length());
+  saved_range = saved_own = cfg.range_km;
+  const float own = prefs.getFloat("range", 0);
+  if (own >= 5 && own <= 400) cfg.range_km = saved_own = own;
   applyConfig();
 }
 
