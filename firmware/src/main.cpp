@@ -1023,8 +1023,8 @@ static void showMap(const String &key, int missing) {
 static std::atomic<bool> map_busy{false};
 struct MapWork { MapWork() { while (map_busy.exchange(true)) vTaskDelay(1); } ~MapWork() { map_busy = false; } };
 
-// A map whose tiles are all kept is built at once, each core taking a tile at a time: at the start while the panel and
-// Wi-Fi are being started, so that it is there when the screen lights up, and when the range changes, without waiting
+// A map whose tiles are all kept is built at once: at the start while the panel and Wi-Fi are being started, by both
+// cores, so that it is there when the screen lights up, and when the range changes, without waiting
 // for the feed task to finish its round. If anything is missing it is left to the feed task.
 struct EarlyMap {
   MapPlan *plan = nullptr;
@@ -1034,7 +1034,7 @@ struct EarlyMap {
   float range;
   MapStyle style;
   int detail;
-  bool drawing;                                                  // frames are being drawn meanwhile: keep out of their way
+  bool drawing;                                                  // frames are being drawn meanwhile: one core, and little of the inner memory
   std::atomic<int> next{0}, working{0};
   std::atomic<bool> failed{false};
 };
@@ -1042,12 +1042,12 @@ static EarlyMap early;
 static const uint32_t EARLY_WAIT_MS = 1500;                      // since the start: no longer than this is the screen kept dark for it
 
 static void earlyMapTask(void *first) {
-  if (first) {                                                   // it plans the work, then has the other core join in
+  if (first) {                                                   // it plans the work, and at the start has the other core join in
     planMap(*early.plan, *map_back, early.lat, early.lon, early.range, early.style, early.detail);
     if (early.plan->tiles() > (int)(sizeof raw_tiles / sizeof raw_tiles[0])) early.failed = true;      // or one would push another out
-    else {
+    else if (!early.drawing) {
       early.working++;
-      if (xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, early.drawing ? 0 : 1, nullptr, 1) != pdPASS) early.working--;
+      if (xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, 1, nullptr, 1) != pdPASS) early.working--;
     }
   }
   uint16_t *px = (uint16_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 2, MALLOC_CAP_SPIRAM);
@@ -1082,7 +1082,7 @@ static bool startEarlyMap(bool drawing) {
   bool started = false;
   if (!early.tiles_mu) early.tiles_mu = xSemaphoreCreateMutex();
   if (mapSetup() && early.tiles_mu && (early.key = wantedMap()) != map_built_for &&
-      (early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr) {
+      (early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), drawing ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr) {
     early.lat = radar.home_lat; early.lon = radar.home_lon; early.range = radar.range_km;
     early.style = radar.set.map_style; early.detail = radar.set.map_detail; early.drawing = drawing;
     early.next = 0; early.failed = false; early.working = 1;
