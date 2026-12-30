@@ -867,14 +867,63 @@ static bool mapSetup() {
   return true;
 }
 
+// The finished picture is kept too, so that a restart has the map on screen from the first frame: a radar seldom moves.
+static const char *PICTURE_PATH = "/rm/picture";
+static const uint32_t PICTURE_SETTLED_MS = 5UL * 60UL * 1000UL;   // not kept while someone is still trying ranges: writing it takes seconds
+struct PictureHead { uint32_t magic, key; };
+static const uint32_t PICTURE_MAGIC = 0x31504D52;                 // "RMP1": change it if composeMap() draws differently
+static uint32_t picture_kept = 0;                                 // the key of the one in flash
+
+static String mapKey(double lat, double lon, float range, MapStyle style, int detail) {
+  return String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
+}
+
+// Called once, before the first frame and before the feed task runs.
+static void loadPicture() {
+  if (!radar.set.map || !fs_ok || !mapSetup()) return;
+  uint8_t *data = nullptr; int len = 0; bool stale = false;
+  if (!cacheRead(PICTURE_PATH, data, len, stale)) return;
+  PictureHead head = {};
+  if (len == (int)(sizeof head + sizeof map_front->px)) memcpy(&head, data, sizeof head);
+  const String key = mapKey(radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
+  if (head.magic == PICTURE_MAGIC) picture_kept = head.key;
+  if (head.magic == PICTURE_MAGIC && head.key == hashText(key)) {
+    memcpy(map_front->px, data + sizeof head, sizeof map_front->px);
+    map_front->ready = true; map_back->version = ++map_front->version;
+    radar.map = map_front;
+    snprintf(radar.map_credit, sizeof radar.map_credit, "%s", map_credit);
+    map_missing = 0; map_built_ms = millis(); map_built_for = key;
+  }
+  heap_caps_free(data);
+}
+
+static void keepPicture() {
+  if (!fs_ok || !map_front || map_missing != 0 || millis() - map_built_ms < PICTURE_SETTLED_MS) return;
+  const uint32_t key = hashText(map_built_for);
+  if (key == picture_kept) return;
+  { Lock lock; if (watch.away) return; }                          // a visit is not where the radar lives
+  const int len = sizeof(PictureHead) + sizeof map_front->px;
+  uint8_t *data = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+  if (!data) return;
+  const PictureHead head = {PICTURE_MAGIC, key};
+  memcpy(data, &head, sizeof head);
+  memcpy(data + sizeof head, map_front->px, sizeof map_front->px);
+  cacheWrite(PICTURE_PATH, data, len);
+  heap_caps_free(data);
+  picture_kept = key;                                             // written or not: no second try until the map changes
+}
+
 // Rebuild the map when home, range, style or source changes, and retry now and then while tiles are missing.
 static void updateMap() {
   double lat, lon; float range; MapStyle style; bool want; int detail;
   { Lock lock; lat = radar.home_lat; lon = radar.home_lon; range = radar.range_km; style = radar.set.map_style; want = radar.set.map; detail = radar.set.map_detail; }
   if (!want || !mapSetup()) return;
-  String key = String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
+  String key = mapKey(lat, lon, range, style, detail);
   if (key == map_built_for && (map_missing == 0 || millis() - map_built_ms < 60000)) return;   // be gentle on the tile server
+  static bool been_online = false;
+  been_online = been_online || WiFi.status() == WL_CONNECTED;
   int missing = composeMap(*map_back, device_tiles, lat, lon, range, style, detail);
+  if (missing && !been_online) return;                // starting up, not all kept: no half map, and no minute's wait once Wi-Fi is up
   Lock lock;
   MapImage *t = map_front; map_front = map_back; map_back = t;
   map_back->version = map_front->version;           // keep the two counters in step so every rebuild looks new
@@ -995,14 +1044,15 @@ static void feedTask(void *) {
   route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (;;) {
     uint32_t began = millis();
+    const bool offline = WiFi.status() != WL_CONNECTED;
     if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-    updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
+    updateMap(); keepPicture(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
     if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
     if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
     uint32_t rest = took < every ? every - took : 200;
-    for (uint32_t from = millis(); millis() - from < rest && !link_wanted; ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
+    for (uint32_t from = millis(); millis() - from < rest && !link_wanted && !(offline && WiFi.status() == WL_CONNECTED); ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
   }
 }
 
@@ -1865,6 +1915,7 @@ void setup() {
     uint8_t *icons = (uint8_t *)heap_caps_malloc(ICONS_KEPT * ICON_BYTES, MALLOC_CAP_SPIRAM);
     if (icons) { keepIconsIn(icons, ICONS_KEPT); icons_ok = true; }
   }
+  loadPicture();
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
 
@@ -1896,6 +1947,17 @@ void setup() {
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
   drawFrame(!live_mode);
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
+
+  // What "healthy" means here is that frames keep being drawn, so the watchdog watches the main loop. By default it
+  // watches the idle task on the first core instead, but that core is shared by Wi-Fi, the feed, the map and the screen
+  // sender, and when several are busy at once (a scan during a map download, say) idle can go unserved for seconds
+  // without anything being wrong. That reset the device twice.
+  disableCore0WDT();
+  // The idle hook still feeds the watchdog, and each failed try printed an error to the serial port: about 5 ms with
+  // the first core's interrupts off, at every idle moment.
+  esp_log_level_set("*", ESP_LOG_NONE);
+  // Before the wait for Wi-Fi: a map kept from last time is on screen while the network is still being joined.
+  xTaskCreatePinnedToCore(feedTask, "feed", 12288, nullptr, 1, nullptr, 0);
 
   uint32_t t0 = millis();
   while (have_wifi && WiFi.status() != WL_CONNECTED && (hunt.state != hunt.IDLE || millis() - t0 < 25000)) { huntTick(millis()); drawFrame(!live_mode); }
@@ -1971,16 +2033,7 @@ void setup() {
   server.on("/ota", HTTP_POST, hOtaDone, hOtaRaw);     // (the key is checked as the upload starts: see otaRaw)
   server.on("/ota/dry", HTTP_POST, hOtaDone, hOtaDryRaw);
   server.begin();
-  xTaskCreatePinnedToCore(feedTask, "feed", 12288, nullptr, 1, nullptr, 0);
   last_activity_ms = millis();
-  // What "healthy" means here is that frames keep being drawn, so the watchdog watches the main loop. By default it
-  // watches the idle task on the first core instead, but that core is shared by Wi-Fi, the feed, the map and the screen
-  // sender, and when several are busy at once (a scan during a map download, say) idle can go unserved for seconds
-  // without anything being wrong. That reset the device twice.
-  disableCore0WDT();
-  // The idle hook still feeds the watchdog, and each failed try printed an error to the serial port: about 5 ms with
-  // the first core's interrupts off, at every idle moment.
-  esp_log_level_set("*", ESP_LOG_NONE);
   enableLoopWDT();
 }
 
