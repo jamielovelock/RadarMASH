@@ -877,7 +877,9 @@ static RawTile *rawTile(int z, int x, int y, bool online) {
 }
 
 struct DeviceTiles : TileSource {
+  float range_km = 0;                                        // what the map is being made for
   const uint16_t *tile(int z, int x, int y) override {
+    if (radar.range_km != range_km) return nullptr;            // no longer wanted: on to the new one
     RawTile *t = rawTile(z, x, y, true);
     if (!t) return nullptr;
     if (quickDecode(*t, tile_raw, tile_px)) return tile_px;
@@ -913,6 +915,9 @@ static String mapKey(double lat, double lon, float range, MapStyle style, int de
   return String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
 }
 
+// The caller holds the radar lock.
+static String wantedMap() { return mapKey(radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail); }
+
 // The new map in map_back goes on screen. The caller holds the radar lock.
 static void showMap(const String &key, int missing) {
   MapImage *t = map_front; map_front = map_back; map_back = t;
@@ -922,13 +927,19 @@ static void showMap(const String &key, int missing) {
   map_missing = missing; map_built_ms = millis(); map_built_for = key;
 }
 
-// At the start, a map whose tiles are all kept is built while the panel and Wi-Fi are being started, each core taking a
-// tile at a time, so that it is there when the screen lights up. If anything is missing it is left to the feed task.
+// Whoever is working on map_back and the kept tiles has this set; nobody else touches them.
+static std::atomic<bool> map_busy{false};
+struct MapWork { MapWork() { while (map_busy.exchange(true)) vTaskDelay(1); } ~MapWork() { map_busy = false; } };
+
+// A map whose tiles are all kept is built at once, each core taking a tile at a time: at the start while the panel and
+// Wi-Fi are being started, so that it is there when the screen lights up, and when the range changes, without waiting
+// for the feed task to finish its round. If anything is missing it is left to the feed task.
 struct EarlyMap {
   MapPlan *plan = nullptr;
+  String key;
   SemaphoreHandle_t tiles_mu = nullptr;                          // the kept tiles, and reading them from flash
   std::atomic<int> next{0}, working{0};
-  std::atomic<bool> failed{false}, busy{false};
+  std::atomic<bool> failed{false};
 };
 static EarlyMap early;
 static const uint32_t EARLY_WAIT_MS = 1500;                      // since the start: no longer than this is the screen kept dark for it
@@ -951,40 +962,49 @@ static void earlyMapTask(void *) {
     if (!early.failed) {
       finishMap(*map_back, 0);
       Lock lock;
-      showMap(mapKey(radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail), 0);
+      if (early.key == wantedMap()) showMap(early.key, 0);       // (the range may have moved on meanwhile)
     }
     heap_caps_free(early.plan); early.plan = nullptr;
-    early.busy = false;
+    map_busy = false;
   }
   vTaskDelete(nullptr);
 }
 
-static void startEarlyMap() {
-  if (!radar.set.map || !fs_ok || !mapSetup()) return;
-  early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  early.tiles_mu = xSemaphoreCreateMutex();
-  if (!early.plan || !early.tiles_mu) return;
-  planMap(*early.plan, *map_back, radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
-  if (early.plan->tiles() > (int)(sizeof raw_tiles / sizeof raw_tiles[0])) { heap_caps_free(early.plan); early.plan = nullptr; return; }   // one would push another out
-  early.working = 2; early.busy = true;
+// False if the map is being worked on already: ask again later. The caller holds the radar lock (or nothing else runs yet).
+static bool startEarlyMap() {
+  if (!radar.set.map) return true;
+  if (map_busy.exchange(true)) return false;
   int started = 0;
-  for (int core = 0; core < 2; core++) started += xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, 1, nullptr, core) == pdPASS;
-  if (started < 2 && (early.failed = true, early.working -= 2 - started) == 0) early.busy = false;
+  if (!early.tiles_mu) early.tiles_mu = xSemaphoreCreateMutex();
+  if (mapSetup() && early.tiles_mu && (early.key = wantedMap()) != map_built_for &&
+      (early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr) {
+    planMap(*early.plan, *map_back, radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail);
+    if (early.plan->tiles() <= (int)(sizeof raw_tiles / sizeof raw_tiles[0])) {      // or one would push another out
+      early.next = 0; early.failed = false; early.working = 2;
+      for (int core = 0; core < 2; core++) started += xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, 1, nullptr, core) == pdPASS;
+      if (started == 1) { early.failed = true; if (--early.working == 0) started = 0; }
+    }
+  }
+  if (!started) { heap_caps_free(early.plan); early.plan = nullptr; map_busy = false; }
+  return true;
 }
 
 // Rebuild the map when home, range, style or source changes, and retry now and then while tiles are missing.
 static void updateMap() {
   double lat, lon; float range; MapStyle style; bool want; int detail;
   { Lock lock; lat = radar.home_lat; lon = radar.home_lon; range = radar.range_km; style = radar.set.map_style; want = radar.set.map; detail = radar.set.map_detail; }
-  if (!want || !mapSetup()) return;
+  if (!want) return;
+  MapWork work;
+  if (!mapSetup()) return;
   String key = mapKey(lat, lon, range, style, detail);
   if (key == map_built_for && (map_missing == 0 || millis() - map_built_ms < 60000)) return;   // be gentle on the tile server
   static bool been_online = false;
   been_online = been_online || WiFi.status() == WL_CONNECTED;
+  device_tiles.range_km = range;
   int missing = composeMap(*map_back, device_tiles, lat, lon, range, style, detail);
   if (missing && !been_online) return;                // starting up, not all kept: no half map, and no minute's wait once Wi-Fi is up
   Lock lock;
-  showMap(key, missing);
+  if (key == wantedMap()) showMap(key, missing);
 }
 
 // ---- airline logos (needs PSRAM) ----
@@ -1097,7 +1117,7 @@ static void feedTask(void *) {
   fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
   route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
-  while (early.busy) vTaskDelay(1);
+  while (map_busy) vTaskDelay(1);
   for (;;) {
     uint32_t began = millis();
     const bool offline = WiFi.status() != WL_CONNECTED;
@@ -1108,7 +1128,10 @@ static void feedTask(void *) {
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
     uint32_t rest = took < every ? every - took : 200;
-    for (uint32_t from = millis(); millis() - from < rest && !link_wanted && !(offline && WiFi.status() == WL_CONNECTED); ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
+    for (uint32_t from = millis(); millis() - from < rest && !link_wanted && !(offline && WiFi.status() == WL_CONNECTED); ) {
+      vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
+      if (!offline) updateMap();                             // a new range does not wait for the next round
+    }
   }
 }
 
@@ -2001,7 +2024,7 @@ void setup() {
   // The helper needs the kept icons and blips: without them a strip works things out again, which both cores cannot share.
   if (radar.cache && icons_ok) xTaskCreatePinnedToCore(helperTask, "draw2", 8192, nullptr, 2, &helper, 0);   // above the feed: sharing evenly with it made frames wait during a fetch
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
-  while (early.busy && millis() < EARLY_WAIT_MS) delay(1);   // a kept map is nearly done: let it be in the first picture
+  while (map_busy && millis() < EARLY_WAIT_MS) delay(1);   // a kept map is nearly done: let it be in the first picture
   drawFrame(!live_mode);
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
 
@@ -2112,6 +2135,9 @@ void loop() {
     if (press == Press::Long) markDirty();                   // the range is a setting
   }
   if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }
+
+  static float map_range = radar.range_km;
+  if (radar.range_km != map_range) { Lock lock; if (startEarlyMap()) map_range = radar.range_km; }
 
   drawFrame(!live_mode);
   if (still) delay(5);                                       // no sense racing round, keeping the feed from the radar lock
