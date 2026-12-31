@@ -44,6 +44,25 @@ struct MapImage {
   uint32_t version = 0;     // goes up each time the picture is rebuilt
 };
 
+// The same job in pieces, for working on several tiles at once: plan it, draw each tile (any order, any core, each once),
+// then finish it.
+struct MapPlace {
+  uint8_t tile;        // how many tiles on from the first
+  uint8_t p[4];        // tile pixels to use: the two to blend, or the `shrink` ones to average
+  uint8_t w;           // blending: share of the second, in 256ths
+};
+struct MapPlan {
+  int zoom, shrink, across, down;             // tiles across and down
+  int first_x, first_y;
+  MapStyle style;
+  MapPlace cols[SCREEN_W], rows[SCREEN_H];
+  int tiles() const { return across * down; }
+  bool where(int i, int &x, int &y) const;    // tile i's place in the world; false beyond the poles, where there is none
+};
+void planMap(MapPlan &plan, MapImage &out, double home_lat, double home_lon, float range_km, MapStyle style, int detail = 0);
+void drawMapTile(MapImage &out, const MapPlan &plan, int i, const uint16_t *tile);
+void finishMap(MapImage &out, int missing);
+
 // Fill `out` for this home and range. Returns the number of tiles that were missing (their area is left black).
 int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon, float range_km, MapStyle style, int detail = 0);
 

@@ -423,6 +423,9 @@ TEST(labels_keep_clear_of_the_tag_box) {
   CHECK(whole == renderInBands(*r, 40));
 }
 
+// A new still background is drawn over several frames.
+static void prepareAll(Radar &r) { do r.prepare(); while (r.cache->next_key); }
+
 TEST(cached_scope_matches_the_slow_way) {
   // The cache is a speed-up, not a different picture: every pixel must be within a shade of the uncached result.
   auto r = blankRadar();
@@ -435,7 +438,7 @@ TEST(cached_scope_matches_the_slow_way) {
       r->cache = nullptr;
       Pixels slow = renderWhole(*r);
       r->cache = cache.get();
-      r->prepare();
+      prepareAll(*r);
       Pixels fast = renderWhole(*r);
       int worst = 0;
       for (size_t i = 0; i < slow.size(); i++) {
@@ -469,7 +472,16 @@ TEST(cache_is_rebuilt_when_the_background_changes) {
   r->cache = cache.get();
   uint32_t before = cache->key;
   r->prepare();
+  CHECK(cache->key == before && cache->next_key);     // begun: the one before shows until the new one is whole
+  CHECK(renderWhole(*r) == with_rings);
+  prepareAll(*r);
   CHECK(cache->key != before);
+  ScopeCache *at_once = new ScopeCache();
+  r->cache = at_once;
+  r->prepare();
+  CHECK(memcmp(at_once->bg, cache->bg, sizeof cache->pictures[0]) == 0);
+  r->cache = cache.get();
+  delete at_once;
   CHECK(renderWhole(*r) != with_rings);
   r->prepare();                                       // nothing changed: key stays
   uint32_t same = cache->key;
@@ -596,6 +608,7 @@ TEST(only_the_columns_that_changed_are_sent) {
 }
 
 TEST(drawing_only_what_changed_gives_the_same_picture) {
+  struct EveryFrame { EveryFrame() { scope_turns = 0; } ~EveryFrame() { scope_turns = 1; } } whole_trail;
   std::unique_ptr<ScopeCache> cache(new ScopeCache());
   std::unique_ptr<Logo> logo(new Logo());
   for (int i = 0; i < LOGO_SIZE * LOGO_SIZE; i++) { logo->px[i] = (uint16_t)(i * 37); logo->alpha[i] = (uint8_t)(i * 5); }
@@ -649,4 +662,152 @@ TEST(drawing_only_what_changed_gives_the_same_picture) {
   r->set.sweep = true;
   screen.frame(*r); screen.frame(*r);
   CHECK(screen.drawn == 0);                               // nothing moved: nothing drawn
+}
+
+// The light on aircraft and their labels has its edge on the sweep line itself.
+TEST(sweep_lights_exactly_what_it_has_passed) {
+  auto r = blankRadar();
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  r->cache = cache.get();
+  r->set.auto_cycle = false; r->set.trails = false; r->set.rings = false; r->set.sweep = true; r->set.fade = true;
+  demoTraffic(*r, 0);
+  int parted = 0;
+  for (uint32_t t = 0; t < 4000; t += 17) {
+    r->tick(t); r->selected = -1; r->prepare();
+    Pixels whole = renderWhole(*r);
+    CHECK(whole == renderInBands(*r, 40));
+    for (int i = 0; i < r->count; i++) {
+      const Blip &b = cache->blips[i];
+      if (!b.shown || !b.label.split) continue;
+      parted++;
+      const double s = r->sweep_deg * 3.14159265358979 / 180, sx = sin(s), sy = -cos(s);
+      const Aircraft &a = r->ac[i];
+      for (int y = a.label_y; y < a.label_y + 12; y++)
+        for (int x = a.label_x; x < a.label_x + Canvas::textWidth(a.callsign, 2); x++) {
+          if (whole[y * SCREEN_W + x] != b.label.dark) continue;
+          CHECK(sx * (y - CENTRE) - sy * (x - CENTRE) > -0.01);      // dark only where the line has yet to come
+        }
+    }
+  }
+  CHECK(parted > 20);
+}
+
+TEST(light_runs_on_evenly_as_the_line_comes_and_goes) {
+  auto r = blankRadar();
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  r->cache = cache.get(); r->set.auto_cycle = false;
+  demoTraffic(*r, 0);
+  std::vector<int> lit(r->count, -1), dark(r->count, -1);
+  std::vector<bool> was(r->count, false);
+  auto green = [](Color c) { return (int)(c >> 5 & 63); };
+  int crossings = 0;
+  for (uint32_t t = 0; t < 8000; t += 4) {
+    r->tick(t); r->selected = -1; r->prepare(); renderWhole(*r);
+    for (int i = 0; i < r->count; i++) {
+      const Blip &b = cache->blips[i];
+      if (!b.shown) continue;
+      const int l = green(b.label.col), d = b.label.split ? green(b.label.dark) : l;
+      if (lit[i] >= 0) {
+        if (b.label.split && !was[i]) { crossings++; CHECK(abs(d - dark[i]) <= 1); }   // the line arrives: what it has yet to reach stays
+        else CHECK(abs(l - lit[i]) <= 1 );                                             // it leaves: what it has passed stays
+      }
+      lit[i] = l; dark[i] = d; was[i] = b.label.split;
+    }
+  }
+  CHECK(crossings > 5);
+}
+TEST(taking_turns_leaves_the_faint_end_of_the_trail_a_shade_out_at_most) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  Screen screen;
+  int most = 0, near = 0;
+  long drawn[2] = {};
+  for (int turns = 1; turns >= 0; turns--) {
+    scope_turns = turns;
+    for (int i = 0; i < 240; i++) {
+      r->tick(100000 + (uint32_t)i * 17);
+      screen.frame(*r);
+      drawn[turns] += screen.drawn;
+      const Pixels whole = renderWhole(*r);
+      for (int y = 0; y < SCREEN_H; y++)
+        for (int x = 0; x < SCREEN_W; x++) {
+          const uint16_t a = screen.shown[(size_t)y * SCREEN_W + x], b = whole[(size_t)y * SCREEN_W + x];
+          if (a == b) continue;
+          const int off = std::max(std::max(abs((a >> 11) - (b >> 11)), abs((a >> 5 & 63) - (b >> 5 & 63))), abs((a & 31) - (b & 31)));
+          most = std::max(most, off);
+          float behind = r->sweep_deg - atan2f(x - CENTRE, CENTRE - y) * 57.29578f;
+          behind -= 360.0f * floorf(behind / 360.0f);
+          if (behind < 29) near++;
+        }
+    }
+  }
+  if (getenv("SHOW")) printf("most %d near %d drawn %ld of %ld\n", most, near, drawn[1], drawn[0]);
+  CHECK(most <= 2);                                       // of the 64 shades of green
+  CHECK(near == 0);
+  CHECK(drawn[1] < drawn[0] * 85 / 100);
+}
+
+// In whole shades the trail falls in steps that look like dark lines from the centre.
+// The eye adds up the last few frames. The line must not leave dark spokes between one frame and the next.
+TEST(the_line_leaves_no_gaps_between_frames) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  r->set.rings = false;
+  r->set.sweep_glow = 0;                                     // the line by itself
+  const int line = scope_line;
+  float swing[2] = {};
+  for (int wide = 0; wide < 2; wide++) {
+    scope_line = wide ? line : 0;
+    r->tick(100000 + 1000);
+    for (int i = 0; i < 20; i++) r->prepare();
+    double sum[40] = {}; int n[40] = {};
+    for (int k = 0; k < 12; k++) {
+      r->tick(100000 + 1000 + k * 17);                        // 1.53 degrees a frame
+      const Pixels p = renderWhole(*r);
+      for (int y = 0; y < SCREEN_H; y++)
+        for (int x = 0; x < SCREEN_W; x++) {
+          const float dx = x - CENTRE, dy = y - CENTRE, far = sqrtf(dx * dx + dy * dy);
+          const float at = atan2f(dx, -dy) * 57.29578f - 94;   // 94 to 104 degrees: the line has crossed all of it
+          if (at < 0 || at >= 10 || far < 140 || far > 170) continue;
+          sum[(int)(at * 4)] += p[(size_t)y * SCREEN_W + x] >> 5 & 63; n[(int)(at * 4)]++;
+        }
+    }
+    for (int i = 0; i + 6 < 40; i++) {                        // within any one step of the line
+      double lo = 1e9, hi = 0;
+      for (int j = i; j < i + 6; j++) { lo = std::min(lo, sum[j] / n[j]); hi = std::max(hi, sum[j] / n[j]); }
+      swing[wide] = std::max(swing[wide], (float)(hi - lo));
+    }
+  }
+  scope_line = line;
+  if (getenv("SHOW")) printf("swing %.1f thin, %.1f\n", swing[0], swing[1]);
+  CHECK(swing[1] < swing[0] * 0.3f);
+}
+
+TEST(the_trail_fades_evenly) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  r->set.rings = false;
+  float worst[2] = {};
+  for (int smooth = 0; smooth < 2; smooth++) {
+    scope_smooth = smooth;
+    r->tick(100000 + 1375);                               // the line at 123.75 degrees, off the axes
+    for (int i = 0; i < 20; i++) r->prepare();             // until the kept background is there
+    const Pixels p = renderWhole(*r);
+    double sum[160] = {}; int n[160] = {};                // green light by half degrees behind the line
+    for (int y = 0; y < SCREEN_H; y++)
+      for (int x = 0; x < SCREEN_W; x++) {
+        const float dx = x - CENTRE, dy = y - CENTRE, far = sqrtf(dx * dx + dy * dy);
+        float behind = r->sweep_deg - atan2f(dx, -dy) * 57.29578f;
+        if (behind < 2 || behind >= 75 || far < 60 || far > 160 || fabsf(dx) < 4 || fabsf(dy) < 4) continue;
+        sum[(int)(behind * 2)] += p[(size_t)y * SCREEN_W + x] >> 5 & 63; n[(int)(behind * 2)]++;
+      }
+    for (int i = 5; i < 160; i++)
+      if (n[i] > 40 && n[i - 1] > 40) worst[smooth] = std::max(worst[smooth], (float)fabs(sum[i] / n[i] - sum[i - 1] / n[i - 1]));
+  }
+  if (getenv("SHOW")) printf("steps %.2f, %.2f smooth\n", worst[0], worst[1]);
+  CHECK(worst[0] > 0.6f);
+  CHECK(worst[1] < 0.5f);
 }

@@ -20,21 +20,26 @@
 #include <HTTPClient.h>
 #include <LittleFS.h>
 #include <PNGdec.h>
+#include <miniz.h>
+#include "quicktile.h"
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <driver/gpio_filter.h>
 #include <driver/spi_master.h>
 #include <hal/spi_ll.h>
 #include <soc/gpio_struct.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_psram.h>
+#include <esp_log.h>
 #include <esp_task_wdt.h>
 #include <esp_mac.h>
 #include <esp_wifi.h>
 #include <mbedtls/platform.h>
 #include <mbedtls/sha256.h>
+#include <atomic>
 
 #include "admin_html.h"
 #include "alert.h"
@@ -47,6 +52,7 @@
 #include "panel_init.h"
 #include "pages.h"
 #include "radar.h"
+#include "refresh_clock.h"
 #include "wifi_html.h"
 #if __has_include("secrets.h")
 #include "secrets.h"                                 // optional: Wi-Fi details for a development build
@@ -95,10 +101,15 @@ static bool psramOk() { return esp_psram_is_initialized() && heap_caps_get_total
 // it internal memory only. There is little of that, and megabytes of external memory. So the large pieces go outside
 // (inside only if that is full), and the small ones, which the sums at the start of a connection use hard, stay inside
 // (outside only if that is full).
+// The lookups' connection goes outside altogether, as does anything that would leave less than TLS_LEAVE inside: two
+// connections being started at once would otherwise use up what the network itself needs.
+static TaskHandle_t feed_task = nullptr, lookup_task = nullptr;
+static bool looking() { return lookup_task && xTaskGetCurrentTaskHandle() == lookup_task; }
+static const size_t TLS_LEAVE = 24 * 1024;
 static void *tlsCalloc(size_t n, size_t size) {
   const uint32_t in = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, out = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-  const bool large = size && n >= 2048 / size;
-  return large ? heap_caps_calloc_prefer(n, size, 2, out, in) : heap_caps_calloc_prefer(n, size, 2, in, out);
+  const bool outside = (size && n >= 2048 / size) || looking() || heap_caps_get_free_size(in) < TLS_LEAVE;
+  return outside ? heap_caps_calloc_prefer(n, size, 2, out, in) : heap_caps_calloc_prefer(n, size, 2, in, out);
 }
 
 // ---- panel ----
@@ -106,13 +117,14 @@ static void *tlsCalloc(size_t n, size_t size) {
 // and hands it over; the sender task works out what changed, turns it for the panel and clocks it out over SPI while the
 // loop is already drawing the next strip.
 // Word-aligned: the checksum reads the strips a word at a time, and the SPI driver's DMA wants an aligned buffer.
-static const int STRIPS = 3;                              // one being sent, one waiting, one being drawn
+static const int STRIPS = 3;                              // one being sent, two being drawn. A fourth: 5% faster with 8 planes, for 14 KB of scarce memory
 static uint16_t strips[STRIPS][SCREEN_W * BAND_ROWS] __attribute__((aligned(4)));   // upright strips of the picture
 static const int PIECE = 60;                              // columns turned and sent at a time
 static const int HALF = PIECE / 2;                        // with overlap: one half on the wire while the other is turned
 static uint16_t turned[PIECE * BAND_ROWS] __attribute__((aligned(4)));         // a piece of a block as the panel wants it (sender task only)
 static bool raw_window = true, overlap = true;            // /bench?win=0&overlap=0 turn them off, to compare
 struct StripJob { uint8_t buf; int16_t y0; bool last; uint32_t drawn; };   // drawn: a bit for each cell that was
+static const uint8_t NO_STRIP = 0xFF;                     // a job that only ends the frame
 static QueueHandle_t free_q, work_q;
 static volatile uint32_t frames_out = 0, frames_sent = 0;  // handed to the sender, and finished by it: equal when it is idle
 static volatile uint32_t picture = 0;                     // running checksum of every frame sent, for the speed test
@@ -196,7 +208,15 @@ HOT static void window(const uint8_t *cols, const uint8_t *rows) {
 static spi_transaction_t wire;
 static bool flying = false;
 static int side = 0;
-HOT static void land() { if (flying) { spi_device_polling_end(panel, portMAX_DELAY); flying = false; } }
+// irq: sleep while a piece is on the wire instead of watching it, so the drawing helper on this core can use that time.
+static bool irq_send = true;                               // /bench?irq=0 to compare
+HOT static void land() {
+  if (!flying) return;
+  spi_transaction_t *r;
+  if (irq_send) spi_device_get_trans_result(panel, &r, portMAX_DELAY);
+  else spi_device_polling_end(panel, portMAX_DELAY);
+  flying = false;
+}
 
 // The panel is mounted a quarter turn round: upright (x, y) is panel column 359 - y, panel row x. So an upright block of
 // rows and columns becomes a block of panel columns and rows, sent row by row, most-significant byte first.
@@ -217,7 +237,7 @@ HOT static void pushBlock(const uint16_t *band, int y0, int x0, int x1) {   // c
     wire = {};
     wire.length = (size_t)n * 16;
     wire.tx_buffer = out;
-    const esp_err_t e = spi_device_polling_start(panel, &wire, portMAX_DELAY);
+    const esp_err_t e = irq_send ? spi_device_queue_trans(panel, &wire, portMAX_DELAY) : spi_device_polling_start(panel, &wire, portMAX_DELAY);
     flying = e == ESP_OK;
     if (!flying) panel_err = e;
   }
@@ -259,9 +279,9 @@ HOT static void senderTask(void *) {
   StripJob job;
   for (;;) {
     xQueueReceive(work_q, &job, portMAX_DELAY);
-    pushBand(strips[job.buf], job.y0, job.drawn);
+    if (job.buf != NO_STRIP) pushBand(strips[job.buf], job.y0, job.drawn);
     if (job.last || !uxQueueMessagesWaiting(work_q)) land();   // nothing left in flight when the sender may wait
-    xQueueSend(free_q, &job.buf, portMAX_DELAY);
+    if (job.buf != NO_STRIP) xQueueSend(free_q, &job.buf, portMAX_DELAY);
     if (job.last) {
       for (auto &row : slice_sum) for (uint32_t v : row) picture = (picture ^ v) * 16777619u;
       frames_sent = frames_sent + 1;
@@ -297,6 +317,70 @@ static void paint(Canvas &c) {
 }
 
 static bool still = false;                                 // nothing on the screen changed in the last frame
+
+// Both cores draw. The strips a frame needs are taken one at a time by whichever is free: the main loop, or a helper on
+// the sender's core, which sends for only part of each frame. The helper gives way to the sender (a higher priority).
+static bool two_cores = true;                              // /bench?cores=1 to compare
+static TaskHandle_t helper = nullptr;
+static uint8_t strip_list[SCREEN_H / BAND_ROWS];
+static std::atomic<uint32_t> work{0};                      // the frame's strips: how many << 8 | the next to take
+static std::atomic<int> helping{0};
+static uint32_t perf_help_us = 0, perf_help_strips = 0;
+
+static int claimStrip() {
+  uint32_t v = work.load();
+  do { if ((v & 0xFF) >= (v >> 8 & 0xFF)) return -1; } while (!work.compare_exchange_weak(v, v + 1));
+  return strip_list[v & 0xFF];
+}
+
+HOT static void drawStrip(int i, bool help) {
+  const int y0 = i * BAND_ROWS;
+  const uint32_t drawn = plan.dirty[i];
+  uint8_t buf;
+  const uint32_t w = micros();
+  xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
+  const uint32_t t = micros();
+  Canvas c(strips[buf], y0, BAND_ROWS);
+  c.plan = &plan;
+  paint(c);
+  const uint32_t d = micros() - t;
+  if (help) { perf_help_us += d; perf_help_strips++; }
+  else { perf_wait_us += t - w; perf_draw_us += d; }
+  __atomic_fetch_add(&perf_drawn_cells, (uint32_t)__builtin_popcount(drawn), __ATOMIC_RELAXED);
+  StripJob job{buf, (int16_t)y0, false, drawn};
+  xQueueSend(work_q, &job, portMAX_DELAY);
+}
+
+HOT static void helperTask(void *) {
+  uint32_t paused = 0;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    helping++;                                             // before taking a strip: the loop waits for this to drop
+    for (int i; (i = claimStrip()) >= 0;) drawStrip(i, true);
+    helping--;
+    if (millis() - paused >= 100) { vTaskDelay(pdMS_TO_TICKS(1)); paused = millis(); }   // let this core's idle task run
+  }
+}
+
+// The panel shows its picture from left to right, and a strip sent after it has passed still shows the sweep where it was:
+// the line and the glow behind it look broken. So on the left half of its turn the strip where the
+// sweep reaches furthest to the left goes out first. (On the right there is time enough, and from the top down is quicker.)
+static const int GLOW_DEG = 30;                            // how much of the glow counts: the rest changes too little to see
+static uint32_t stripOrder() {
+  static const int N = SCREEN_H / BAND_ROWS;
+  int16_t reach[N];
+  std::fill(reach, reach + N, (int16_t)SCREEN_W);
+  if (radar.set.sweep && radar.sweep_deg > 180)
+    for (int d = 0; d <= GLOW_DEG; d += 10) {
+      const float a = (radar.sweep_deg - d) * PI / 180.0f, sx = sinf(a), sy = -cosf(a);
+      for (int r = 0; r <= (int)RADAR_RADIUS; r += 12) { int16_t &to = reach[(int)(CENTRE + sy * r) / BAND_ROWS]; to = min(to, (int16_t)(CENTRE + sx * r)); }
+    }
+  uint32_t n = 0;
+  for (int i = 0; i < N; i++) if (plan.dirty[i]) strip_list[n++] = (uint8_t)i;
+  std::stable_sort(strip_list, strip_list + n, [&](uint8_t p, uint8_t q) { return reach[p] < reach[q]; });
+  return n;
+}
+
 static void renderFrame() {
   still = true;
   radar.prepare();
@@ -307,30 +391,92 @@ static void renderFrame() {
   plan.finish();
   perf_plan_us += micros() - p;
   frames_out = frames_out + 1;
-  for (int y0 = 0; y0 < SCREEN_H; y0 += BAND_ROWS) {
-    const uint32_t drawn = plan.dirty[y0 / BAND_ROWS];
-    const bool last = y0 + BAND_ROWS >= SCREEN_H;
-    if (drawn) still = false;
-    if (!drawn && !last) continue;                         // nothing to send; the last one also ends the frame
-    uint8_t buf;
-    uint32_t w = micros();
-    xQueueReceive(free_q, &buf, portMAX_DELAY);            // waits here only if the sender is behind
-    perf_wait_us += micros() - w;
-    uint32_t t = micros();
-    Canvas c(strips[buf], y0, BAND_ROWS);
-    c.plan = &plan;
-    if (drawn) paint(c);
-    perf_drawn_cells += __builtin_popcount(drawn);
-    perf_draw_us += micros() - t;
-    StripJob job{buf, (int16_t)y0, last, drawn};
-    xQueueSend(work_q, &job, portMAX_DELAY);
-  }
+  const uint32_t n = stripOrder();
+  if (n) still = false;
+  work.store(n << 8);
+  // An empty sky is quicker on one core, and the first positions come sooner with the other core left to fetch them.
+  if (two_cores && helper && n > 1 && radar.count) xTaskNotifyGive(helper);
+  for (int i; (i = claimStrip()) >= 0;) drawStrip(i, false);
+  while (helping.load()) {}                                // the helper finishes the strip it took
+  StripJob end{NO_STRIP, 0, true, 0};
+  xQueueSend(work_q, &end, portMAX_DELAY);
   frames++; perf_frames++;
+}
+
+// ---- the panel's refreshes ----
+// The panel tells when it starts to show a picture, on a pin of its own: 58 or 59 times a second, each unit a little
+// different. Frames keep to that and the sweep moves by whole refreshes, so its steps are all alike. Without the signal
+// the pace is kept by the clock.
+static const int PIN_TE = 15;
+static RefreshClock beat;
+static portMUX_TYPE beat_mu = portMUX_INITIALIZER_UNLOCKED;
+static void IRAM_ATTR onRefresh() {
+  const uint32_t now = micros();
+  for (int i = 0, low = 0; i < 40; i++) {                  // other wires set the pin off too, for less than the 0.2 ms it lasts
+    if (!(GPIO.in >> PIN_TE & 1) && ++low > 8) return;
+    delayMicroseconds(1);
+  }
+  portENTER_CRITICAL_ISR(&beat_mu); beat.edge(now); portEXIT_CRITICAL_ISR(&beat_mu);
+}
+static void beatBegin() {
+  pinMode(PIN_TE, INPUT);
+  gpio_pin_glitch_filter_config_t calm = {};
+  calm.clk_src = GLITCH_FILTER_CLK_SRC_DEFAULT; calm.gpio_num = (gpio_num_t)PIN_TE;
+  gpio_glitch_filter_handle_t filter;
+  if (gpio_new_pin_glitch_filter(&calm, &filter) == ESP_OK) gpio_glitch_filter_enable(filter);
+  attachInterrupt(PIN_TE, onRefresh, RISING);
+}
+struct Beat { uint32_t count, since, period; bool on; };   // refreshes so far, and microseconds into this one
+static Beat beatNow() {
+  portENTER_CRITICAL(&beat_mu);
+  const uint32_t now = micros();
+  beat.run(now);                                           // runs on by itself where there is no signal
+  const int32_t since = (int32_t)(now - beat.base);
+  const Beat b{beat.count, since > 0 ? (uint32_t)since : 0, beat.period, beat.good(now)};
+  portEXIT_CRITICAL(&beat_mu);
+  return b;
+}
+
+static const uint32_t PACE_SLACK = 80;                     // how late a frame may start and still count as on time, percent of a refresh
+static uint32_t pace_steps[4] = {}, pace_busy = 0, pace_worst = 0, pace_n = 0;   // frames by refreshes moved on (3: more); time a frame takes
+
+// How long before a refresh a frame starts, us: the sweep is then sent before the panel comes to it, but not so early that
+// the panel is still showing that part of the picture before. It comes to the left side first.
+static const int HEAD_START = 9000, HEAD_SWING = 3000;
+static int32_t headStart() { return HEAD_START - (radar.set.sweep ? (int32_t)(HEAD_SWING * sinf(radar.sweep_deg * PI / 180.0f)) : 0); }
+
+// Waits until the next frame is due, and returns how many microseconds from now it will be seen. A frame that runs over is made up for by
+// starting the next one straight away: only when that is not enough is a refresh missed out.
+static uint32_t nextFrame() {
+  static uint32_t target = 0, left_at = 0;
+  const uint32_t busy = micros() - left_at;
+  if (left_at) { pace_busy += busy; pace_worst = max(pace_worst, busy); pace_n++; }
+  Beat b = beatNow();
+  uint32_t next = target + 1;
+  const int32_t wait = (int32_t)(next - 1 - b.count);
+  if (wait > 3 || wait < -3) next = b.count + 1;           // a long stop, or the first frame
+  else if (wait > 0) {
+    const int32_t head = headStart();
+    for (;;) {
+      b = beatNow();
+      const int32_t left = (int32_t)(next - 1 - b.count) * (int32_t)b.period - (int32_t)b.since - head;
+      if (left <= 0) break;
+      if (left > 2500) vTaskDelay(pdMS_TO_TICKS((left - 1500) / 1000));
+    }
+  } else while ((int32_t)(b.count + 1 - next) * (int32_t)b.period + (int32_t)b.since > (int32_t)(b.period * PACE_SLACK / 100)) next++;
+  pace_steps[min<uint32_t>(next - target, 3)]++;
+  target = next;
+  left_at = micros();
+  b = beatNow();
+  const int32_t ahead = (int32_t)(next - b.count) * (int32_t)b.period - (int32_t)b.since;
+  return ahead > 0 ? (uint32_t)ahead : 0;
 }
 
 static void drawFrame(bool demo) {
   static uint32_t last_start = 0;
-  uint32_t t0 = millis();
+  const uint32_t ahead_us = nextFrame();
+  const uint64_t now_us = (uint64_t)esp_timer_get_time();
+  const uint32_t t0 = (uint32_t)(now_us / 1000);
   frame_ms = t0 - last_start; last_start = t0;             // time from one frame to the next, sending included
   Lock lock;
   if (demo) {
@@ -344,7 +490,7 @@ static void drawFrame(bool demo) {
   pages.utc_offset_min = clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min;
   radar.clock_min = (int16_t)clockMinutes((long long)time(nullptr), clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min);
   radar.clock_utc = clock_auto && !zone_known;       // zone not found yet: UTC, marked Z
-  radar.tick(t0);
+  radar.tick(t0, ahead_us + (uint32_t)(now_us % 1000));
   renderFrame();
 }
 
@@ -375,7 +521,7 @@ static Aircraft *fresh = nullptr;                   // the feed task's working l
 
 struct RouteEntry { char callsign[9]; RouteInfo info; bool known; uint32_t when_ms; };
 static const int ROUTES_KEPT = 96;                  // more than MAX_AIRCRAFT, or a full sky would be looked up over and over
-static RouteEntry *route_cache = nullptr;           // in PSRAM when there is some; only the feed task uses it
+static RouteEntry *route_cache = nullptr;           // in PSRAM when there is some; written with the lock held
 static int route_next = 0;
 static RouteEntry *findRoute(const char *cs) {
   for (int i = 0; i < ROUTES_KEPT; i++) if (route_cache[i].callsign[0] && strcmp(route_cache[i].callsign, cs) == 0) return &route_cache[i];
@@ -385,28 +531,35 @@ static RouteEntry *findRoute(const char *cs) {
 // Secure connections are checked against the built-in list of certificate authorities (the same list browsers trust),
 // so a feed or map server is who it says it is. Plain http:// addresses, for a server on the home network, are allowed.
 static bool verify_certs = true;
-static WiFiClient plain_client;
+static WiFiClient plain_client[2];                  // one a task, as with the secure ones below
 static void secure(WiFiClientSecure &c) { if (verify_certs) c.useBuiltinCACertBundle(); else c.setInsecure(); }
 
 // Starting a secure connection is a lot of work, and the feed is asked every few seconds, so the last connection is kept
-// and used again if the next request is to the same site. There is memory for only one: it is closed before another is
-// opened. Only the feed task uses it. Anything else that needs the memory sets link_wanted and waits for link_open to clear.
+// and used again if the next request is to the same site. The feed task and the lookup task have one each, so that asking
+// about a route neither closes the feed's nor holds up the positions. Each task closes its own before it opens another.
+// Anything else that needs the memory sets link_wanted and waits for linksOpen() to clear.
 struct Link { WiFiClientSecure tls; HTTPClient http; String site; bool verify; };
-static Link *kept_link = nullptr;
-static volatile bool link_open = false, link_wanted = false;
+static Link *links[2] = {};                         // the feed task's, the lookup task's
+static volatile bool link_open[2] = {}, link_wanted = false;
+static int myLink() { return looking(); }
+static bool linksOpen() { return link_open[0] || link_open[1]; }
 static int links_opened = 0, links_reused = 0;
 // The last request that failed: its HTTP code (429 is the site saying "too many requests"; below 1, no answer; -200, an
 // empty answer) and when. Shown in /api/status, because "the feed had an error" does not say whose fault it was.
 static int fail_code = 0; static uint32_t fail_ms = 0;
+static int last_code[2] = {};                       // and the code of the last request of each task
 
 static void closeLink() {
-  if (kept_link) { kept_link->tls.stop(); delete kept_link; kept_link = nullptr; }
-  link_open = false;
+  const int me = myLink();
+  if (links[me]) { links[me]->tls.stop(); delete links[me]; links[me] = nullptr; }
+  link_open[me] = false;
 }
 
 // Sends a request and returns the HTTP code, or less than 1 if there was no answer. The caller reads all of the reply and
 // then calls doneLink(true), or doneLink(false) if it did not: what is left of one reply must not be taken for the next.
 static int getLink(const String &url) {
+  const int me = myLink();
+  Link *&kept_link = links[me];
   int slash = url.indexOf('/', url.indexOf("://") + 3);
   String site = slash < 0 ? url : url.substring(0, slash);
   bool secured = url.startsWith("https://");
@@ -415,7 +568,7 @@ static int getLink(const String &url) {
     if (!again) {
       closeLink();
       kept_link = new Link();
-      link_open = true;
+      link_open[me] = true;
       kept_link->site = site; kept_link->verify = verify_certs;
       secure(kept_link->tls);
       kept_link->http.setReuse(secured);
@@ -424,35 +577,50 @@ static int getLink(const String &url) {
     HTTPClient &http = kept_link->http;
     http.setUserAgent(USER_AGENT);
     http.setConnectTimeout(8000); http.setTimeout(8000);
-    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client, url)) ? http.GET() : -100;
+    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client[me], url)) ? http.GET() : -100;
     if (code > 0 || !again) return code;
     closeLink();                                     // the site had closed the kept one: once more, with a new one
   }
 }
 static void doneLink(bool all_read) {
+  Link *kept_link = links[myLink()];
   if (!kept_link) return;
   kept_link->http.end();
   if (!all_read || !kept_link->site.startsWith("https://") || !kept_link->http.connected()) closeLink();
 }
 
 static bool httpsGet(const String &url, String &body) {
-  int code = getLink(url);
+  int code = last_code[myLink()] = getLink(url);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
-  if (ok) body = kept_link->http.getString();
+  const bool refused = code == 429 && links[myLink()]->http.getSize() >= 0 && links[myLink()]->http.getSize() < 2048;
+  if (ok || refused) body = links[myLink()]->http.getString();    // (a refusal is read too: the connection is still good)
   if (!ok || !body.length()) { fail_code = code == 200 ? -200 : code; fail_ms = millis() | 1; }
   ok = ok && body.length() > 0;
-  doneLink(ok);
+  doneLink(ok || refused);
   return ok;
 }
 
+// A request to one of the aircraft services, which must not be asked too often: waits first if the last was only just now.
+static bool aircraftGet(const String &url, String &body) {
+  static uint32_t last_ms = 0;
+  if (uint32_t wait = feedGapMs(millis(), last_ms)) vTaskDelay(pdMS_TO_TICKS(wait) + 1);
+  bool ok = httpsGet(url, body);
+  last_ms = millis() | 1;
+  return ok;
+}
+
+static int feed_refusals = 0;                       // positions refused in a row, for asking too often
+static int asked_nm = 0;                            // how far out the last request for positions reached
 static void pollFeed() {
   double lat, lon; int nm, limit;
   { Lock lock; lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm()); limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); }
+  asked_nm = nm;
   String url, url_before;
   { Lock lock; url = url_before = feed_url; }
   url.replace("{lat}", String(lat, 4)); url.replace("{lon}", String(lon, 4)); url.replace("{nm}", String(nm));
   String body;
-  int n = httpsGet(url, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, include_ground, fresh, limit) : -1;
+  int n = aircraftGet(url, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, include_ground, fresh, limit) : -1;
+  feed_refusals = last_code[0] == 429 ? feed_refusals + 1 : 0;
   body = String();
   Lock lock;
   if (radar.home_lat != lat || radar.home_lon != lon) return;   // the scope moved while this was being fetched: wrong sky
@@ -598,8 +766,8 @@ static void watchWorld() {
     for (int i = 0; i < WATCH_LIST; i++) new (&watch_list[i]) Aircraft();
   }
   String body;
-  int n = httpsGet(WATCH_ADSB_FI, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1;
-  if (n < 0) { body = String(); n = httpsGet(WATCH_ADSB_LOL, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1; }
+  int n = aircraftGet(WATCH_ADSB_FI, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1;
+  if (n < 0) { body = String(); n = aircraftGet(WATCH_ADSB_LOL, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, false, watch_list, WATCH_LIST) : -1; }
   body = String();
   if (n < 0) return;                                 // no answer is not the same as all clear
   for (int i = 1; i < n; i++)                        // the nearest to home is the one offered
@@ -738,6 +906,7 @@ static String map_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 static char map_credit[28] = "(c) OpenStreetMap";
 static MapImage *map_front = nullptr, *map_back = nullptr;   // front is on screen; back is being built
 static uint16_t *tile_px = nullptr;                          // one decoded tile
+static uint8_t *tile_raw = nullptr;                          // working memory for decoding it
 static PNG *png = nullptr;
 static int map_tiles_fetched = 0, map_tiles_failed = 0, map_decode_failed = 0, map_missing = -1;
 static uint32_t map_built_ms = 0;
@@ -755,7 +924,7 @@ static int pngLine(PNGDRAW *d) {
 static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
   bool ok = false;
   if (getLink(url) == 200) {
-    HTTPClient &http = kept_link->http;
+    HTTPClient &http = links[myLink()]->http;
     len = http.getSize();
     if (len > 0 && len <= 300000 && (data = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM)) != nullptr) {
       // Read until it is all here. A tile arrives in bursts, so a single read with the stream's short timeout gives up early.
@@ -776,24 +945,63 @@ static bool fetchBytes(const String &url, uint8_t *&data, int &len) {
   return ok;
 }
 
+// Unpacks with the routine in the chip's ROM. Its 11 KB of tables go in the fast memory if there is plenty.
+struct RomInflater : Inflater {
+  tinfl_decompressor *d;
+  bool begun = false;
+  RomInflater() {
+    const bool plenty = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > 80 * 1024;
+    d = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), plenty ? MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT : MALLOC_CAP_SPIRAM);
+  }
+  ~RomInflater() { heap_caps_free(d); }
+  bool feed(const uint8_t *in, size_t n, bool more, uint8_t *out, size_t size, size_t &pos) override {
+    if (!d) return false;
+    if (!begun) { tinfl_init(d); begun = true; }
+    size_t took = n, made = size - pos;
+    const int s = tinfl_decompress(d, in, &took, out, out + pos, &made,
+                                   TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | (more ? TINFL_FLAG_HAS_MORE_INPUT : 0));
+    pos += made;
+    return s == TINFL_STATUS_DONE || (more && s == TINFL_STATUS_NEEDS_MORE_INPUT);
+  }
+};
+
+static bool quickDecode(const RawTile &t, uint8_t *raw, uint16_t *out) {
+  RomInflater inflater;
+  return raw && quickTile(t.data, t.len, inflater, raw, out);
+}
+
+static void tilePath(char (&path)[48], int z, int x, int y) { snprintf(path, sizeof path, "/rm/t%08x_%d_%d_%d", (unsigned)hashText(map_url), z, x, y); }
+
+// The tile as it was downloaded: from memory, from flash, or (if `online`) from the network.
+static RawTile *rawTile(int z, int x, int y, bool online) {
+  for (RawTile &r : raw_tiles) if (r.data && r.z == z && r.x == x && r.y == y) return &r;
+  uint8_t *data = nullptr; int len = 0;
+  char path[48];
+  tilePath(path, z, x, y);
+  if (online) {
+    String url = map_url;
+    url.replace("{z}", String(z)); url.replace("{x}", String(x)); url.replace("{y}", String(y)); url.replace("{s}", "a");
+    bool cached = false, keep;
+    { Lock lock; keep = !watch.away; }                       // a visit to an emergency somewhere is not worth keeping
+    if (!fetchCached(path, url, data, len, keep, cached)) { map_tiles_failed++; return nullptr; }
+    if (!cached) map_tiles_fetched++;
+  } else {
+    bool stale;
+    if (!cacheRead(path, data, len, stale)) return nullptr;
+  }
+  RawTile *t = &raw_tiles[raw_next]; raw_next = (raw_next + 1) % (int)(sizeof raw_tiles / sizeof raw_tiles[0]);
+  if (t->data) heap_caps_free(t->data);
+  *t = RawTile{z, x, y, data, len};
+  return t;
+}
+
 struct DeviceTiles : TileSource {
-  char last_path[48];
+  float range_km = 0;                                        // what the map is being made for
   const uint16_t *tile(int z, int x, int y) override {
-    RawTile *t = nullptr;
-    for (RawTile &r : raw_tiles) if (r.data && r.z == z && r.x == x && r.y == y) { t = &r; break; }
-    if (!t) {
-      String url = map_url;
-      url.replace("{z}", String(z)); url.replace("{x}", String(x)); url.replace("{y}", String(y)); url.replace("{s}", "a");
-      uint8_t *data = nullptr; int len = 0;
-      bool cached = false, keep;
-      { Lock lock; keep = !watch.away; }                     // a visit to an emergency somewhere is not worth keeping
-      snprintf(last_path, sizeof last_path, "/rm/t%08x_%d_%d_%d", (unsigned)hashText(map_url), z, x, y);
-      if (!fetchCached(last_path, url, data, len, keep, cached)) { map_tiles_failed++; return nullptr; }
-      if (!cached) map_tiles_fetched++;
-      t = &raw_tiles[raw_next]; raw_next = (raw_next + 1) % (int)(sizeof raw_tiles / sizeof raw_tiles[0]);
-      if (t->data) heap_caps_free(t->data);
-      *t = RawTile{z, x, y, data, len};
-    }
+    if (radar.range_km != range_km) return nullptr;            // no longer wanted: on to the new one
+    RawTile *t = rawTile(z, x, y, true);
+    if (!t) return nullptr;
+    if (quickDecode(*t, tile_raw, tile_px)) return tile_px;
     bool ok = png->openRAM(t->data, t->len, pngLine) == PNG_SUCCESS;
     if (ok) {
       ok = png->getWidth() == TILE_SIZE && png->getHeight() == TILE_SIZE && png->decode(nullptr, 0) == PNG_SUCCESS;
@@ -801,8 +1009,9 @@ struct DeviceTiles : TileSource {
     }
     if (!ok) {                                               // do not keep a tile we cannot read, in memory or in flash
       map_decode_failed++; heap_caps_free(t->data); t->data = nullptr;
-      snprintf(last_path, sizeof last_path, "/rm/t%08x_%d_%d_%d", (unsigned)hashText(map_url), z, x, y);
-      cacheRemove(last_path);
+      char path[48];
+      tilePath(path, z, x, y);
+      cacheRemove(path);
     }
     return ok ? tile_px : nullptr;
   }
@@ -815,8 +1024,98 @@ static bool mapSetup() {
   void *a = heap_caps_malloc(sizeof(MapImage), MALLOC_CAP_SPIRAM), *b = heap_caps_malloc(sizeof(MapImage), MALLOC_CAP_SPIRAM);
   void *p = heap_caps_malloc(sizeof(PNG), MALLOC_CAP_SPIRAM);
   tile_px = (uint16_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 2, MALLOC_CAP_SPIRAM);
-  if (!a || !b || !p || !tile_px) return false;
+  tile_raw = (uint8_t *)heap_caps_malloc(QUICK_RAW_BYTES, MALLOC_CAP_SPIRAM);
+  if (!a || !b || !p || !tile_px || !tile_raw) return false;
   map_front = new (a) MapImage(); map_back = new (b) MapImage(); png = new (p) PNG();
+  return true;
+}
+
+static String mapKey(double lat, double lon, float range, MapStyle style, int detail) {
+  return String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
+}
+
+// The caller holds the radar lock.
+static String wantedMap() { return mapKey(radar.home_lat, radar.home_lon, radar.range_km, radar.set.map_style, radar.set.map_detail); }
+
+// The new map in map_back goes on screen. The caller holds the radar lock.
+static void showMap(const String &key, int missing) {
+  MapImage *t = map_front; map_front = map_back; map_back = t;
+  map_back->version = map_front->version;           // keep the two counters in step so every rebuild looks new
+  radar.map = map_front;
+  snprintf(radar.map_credit, sizeof radar.map_credit, "%s", map_credit);
+  map_missing = missing; map_built_ms = millis(); map_built_for = key;
+}
+
+// Whoever is working on map_back and the kept tiles has this set; nobody else touches them.
+static std::atomic<bool> map_busy{false};
+struct MapWork { MapWork() { while (map_busy.exchange(true)) vTaskDelay(1); } ~MapWork() { map_busy = false; } };
+
+// A map whose tiles are all kept is built at once: at the start while the panel and Wi-Fi are being started, by both
+// cores, so that it is there when the screen lights up, and when the range changes, without waiting
+// for the feed task to finish its round. If anything is missing it is left to the feed task.
+struct EarlyMap {
+  MapPlan *plan = nullptr;
+  String key;
+  SemaphoreHandle_t tiles_mu = nullptr;                          // the kept tiles, and reading them from flash
+  double lat, lon;
+  float range;
+  MapStyle style;
+  int detail;
+  bool drawing;                                                  // frames are being drawn meanwhile: one core, and little of the inner memory
+  std::atomic<int> next{0}, working{0};
+  std::atomic<bool> failed{false};
+};
+static EarlyMap early;
+static const uint32_t EARLY_WAIT_MS = 1500;                      // since the start: no longer than this is the screen kept dark for it
+
+static void earlyMapTask(void *first) {
+  if (first) {                                                   // it plans the work, and at the start has the other core join in
+    planMap(*early.plan, *map_back, early.lat, early.lon, early.range, early.style, early.detail);
+    if (early.plan->tiles() > (int)(sizeof raw_tiles / sizeof raw_tiles[0])) early.failed = true;      // or one would push another out
+    else if (!early.drawing) {
+      early.working++;
+      if (xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, nullptr, 1, nullptr, 1) != pdPASS) early.working--;
+    }
+  }
+  uint16_t *px = (uint16_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 2, MALLOC_CAP_SPIRAM);
+  uint8_t *raw = (uint8_t *)heap_caps_malloc(QUICK_RAW_BYTES, MALLOC_CAP_SPIRAM);
+  if (!px || !raw) early.failed = true;
+  for (int i; !early.failed && (i = early.next++) < early.plan->tiles();) {
+    int x, y;
+    if (!early.plan->where(i, x, y)) continue;
+    xSemaphoreTake(early.tiles_mu, portMAX_DELAY);
+    const RawTile *t = rawTile(early.plan->zoom, x, y, false);
+    xSemaphoreGive(early.tiles_mu);
+    if (t && quickDecode(*t, raw, px)) drawMapTile(*map_back, *early.plan, i, px);
+    else early.failed = true;
+  }
+  heap_caps_free(px); heap_caps_free(raw);
+  if (--early.working == 0) {                                    // the last one out
+    if (!early.failed) {
+      finishMap(*map_back, 0);
+      Lock lock;
+      if (early.key == wantedMap()) showMap(early.key, 0);       // (the range may have moved on meanwhile)
+    }
+    heap_caps_free(early.plan); early.plan = nullptr;
+    map_busy = false;
+  }
+  vTaskDelete(nullptr);
+}
+
+// False if the map is being worked on already: ask again later. The caller holds the radar lock (or nothing else runs yet).
+static bool startEarlyMap(bool drawing) {
+  if (!radar.set.map) return true;
+  if (map_busy.exchange(true)) return false;
+  bool started = false;
+  if (!early.tiles_mu) early.tiles_mu = xSemaphoreCreateMutex();
+  if (mapSetup() && early.tiles_mu && (early.key = wantedMap()) != map_built_for &&
+      (early.plan = (MapPlan *)heap_caps_malloc(sizeof(MapPlan), drawing ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) != nullptr) {
+    early.lat = radar.home_lat; early.lon = radar.home_lon; early.range = radar.range_km;
+    early.style = radar.set.map_style; early.detail = radar.set.map_detail; early.drawing = drawing;
+    early.next = 0; early.failed = false; early.working = 1;
+    started = xTaskCreatePinnedToCore(earlyMapTask, "map", 6144, &early, 1, nullptr, 0) == pdPASS;
+  }
+  if (!started) { heap_caps_free(early.plan); early.plan = nullptr; map_busy = false; }
   return true;
 }
 
@@ -824,16 +1123,18 @@ static bool mapSetup() {
 static void updateMap() {
   double lat, lon; float range; MapStyle style; bool want; int detail;
   { Lock lock; lat = radar.home_lat; lon = radar.home_lon; range = radar.range_km; style = radar.set.map_style; want = radar.set.map; detail = radar.set.map_detail; }
-  if (!want || !mapSetup()) return;
-  String key = String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
+  if (!want) return;
+  MapWork work;
+  if (!mapSetup()) return;
+  String key = mapKey(lat, lon, range, style, detail);
   if (key == map_built_for && (map_missing == 0 || millis() - map_built_ms < 60000)) return;   // be gentle on the tile server
+  static bool been_online = false;
+  been_online = been_online || WiFi.status() == WL_CONNECTED;
+  device_tiles.range_km = range;
   int missing = composeMap(*map_back, device_tiles, lat, lon, range, style, detail);
+  if (missing && !been_online) return;                // starting up, not all kept: no half map, and no minute's wait once Wi-Fi is up
   Lock lock;
-  MapImage *t = map_front; map_front = map_back; map_back = t;
-  map_back->version = map_front->version;           // keep the two counters in step so every rebuild looks new
-  radar.map = map_front;
-  snprintf(radar.map_credit, sizeof radar.map_credit, "%s", map_credit);
-  map_missing = missing; map_built_ms = millis(); map_built_for = key;
+  if (key == wantedMap()) showMap(key, missing);
 }
 
 // ---- airline logos (needs PSRAM) ----
@@ -942,20 +1243,49 @@ static void fetchOneLogo() {
   if (made) heap_caps_free(made);
 }
 
+// What the screen can do without for a moment: the map, logos, the weather and routes. Some of these sites take seconds.
+static void lookUp() {
+  updateMap(); fetchOneLogo();                               // these can work from the kept copies before Wi-Fi is up
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!live_mode || feed_ok_ms || feed_errors) lookupZone();   // the first positions go before it: starting two secure connections at once slows both
+  if (route_cache && live_mode) lookupRoutes();
+}
+
+static void lookupTask(void *) {
+  lookup_task = xTaskGetCurrentTaskHandle();
+  while (map_busy) vTaskDelay(1);
+  for (;;) {
+    const bool offline = WiFi.status() != WL_CONNECTED;
+    const uint32_t began = millis(), seen = feed_ok_ms, every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL;
+    if (!link_wanted) lookUp();
+    closeLink();                                             // the next question is often for another site
+    // Until there are new positions, which may bring new callsigns, or it is time anyway.
+    while (link_wanted || (millis() - began < every && feed_ok_ms == seen && !(offline && WiFi.status() == WL_CONNECTED))) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      if (!offline && !link_wanted) updateMap();             // a new range does not wait for the next round
+    }
+  }
+}
+
+static bool feedTooNear() { Lock lock; return feedRadiusNm(radar.feedRangeKm()) > asked_nm; }
+
 static void feedTask(void *) {
+  const bool alone = !psramOk();                             // no memory for a second connection: one task does it all
   fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
-  route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (;;) {
-    uint32_t began = millis();
+    const uint32_t began = millis();
+    const bool offline = WiFi.status() != WL_CONNECTED;
     if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-    updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
-    if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
-    if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
+    if (fresh && route_cache && live_mode && !offline) pollFeed();
+    if (!offline) watchWorld();
+    if (alone) lookUp();
     uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
-    uint32_t rest = took < every ? every - took : 200;
-    for (uint32_t from = millis(); millis() - from < rest && !link_wanted; ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
+    uint32_t rest = feedRestMs(every, took, live_mode ? feed_refusals : 0, esp_random());
+    // A wider range has aircraft that have not been asked for yet: that does not wait.
+    for (uint32_t from = millis(); millis() - from < rest && !link_wanted && !(live_mode && feedTooNear()) && !(offline && WiFi.status() == WL_CONNECTED); )
+      vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(50, rest)));
   }
 }
 
@@ -1484,21 +1814,34 @@ static size_t currentConfigJson(char *buf, size_t n, bool for_saving = false) { 
   if (!watch.away) cfg.range_km = radar.range_km;        // (the range while away at an emergency is not the user's choice)
   return configToJson(cfg, buf, n, for_saving);          // only the saved copy holds the control key
 }
+static uint32_t saved_sum = 0;
+static float saved_range = 0, saved_own = 0;             // the range in the saved settings, and the one kept by itself, which counts
+static uint32_t sumOf(const char *p, size_t n) { uint32_t h = 2166136261u; while (n--) h = (h ^ (uint8_t)*p++) * 16777619u; return h; }
 static void saveConfigIfDue() {
   if (!cfg_dirty || millis() - cfg_dirty_ms < 3000) return;
   char buf[CONFIG_JSON_MAX];
   size_t n;
-  { Lock lock; n = currentConfigJson(buf, sizeof buf, true); }
-  static uint32_t saved_sum = 0;                         // nothing changed (a page switch, say): spare the flash a write
-  uint32_t sum = 2166136261u;
-  for (size_t i = 0; i < n; i++) sum = (sum ^ (uint8_t)buf[i]) * 16777619u;
+  float range;
+  {
+    Lock lock;
+    currentConfigJson(buf, sizeof buf, true);
+    range = cfg.range_km; cfg.range_km = saved_range;    // the range has a place of its own: saving everything takes 65 ms, and the sweep stops for it
+    n = configToJson(cfg, buf, sizeof buf, true);
+    cfg.range_km = range;
+  }
+  const uint32_t sum = sumOf(buf, n);                    // nothing changed (a page switch, say): spare the flash a write
   if (n && sum != saved_sum) { prefs.putString("config", buf); saved_sum = sum; }
+  if (range != saved_own) { prefs.putFloat("range", range); saved_own = range; }
   cfg_dirty = false;
 }
 static void loadConfig() {
   prefs.begin("radarmash", false);
   String saved = prefs.getString("config", "");
   if (saved.length()) configFromJson(saved.c_str(), saved.length(), cfg);
+  saved_sum = sumOf(saved.c_str(), saved.length());
+  saved_range = saved_own = cfg.range_km;
+  const float own = prefs.getFloat("range", 0);
+  if (own >= 5 && own <= 400) cfg.range_km = saved_own = own;
   applyConfig();
 }
 
@@ -1520,6 +1863,17 @@ static void hPerf() {
   String j = String("{\"frames\":") + String(perf_frames) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) + ",\"diff_us\":" + String(perf_diff_us / n) +
              ",\"send_us\":" + String(perf_send_us / n) + ",\"sent_percent\":" + String(perf_sent_px / n * 100 / (SCREEN_W * SCREEN_H)) + ",\"frame_ms\":" + String(frame_ms) + "}";
   perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = 0;
+  server.send(200, "application/json", j);
+}
+
+// How evenly frames follow the panel, since the last call.
+static void hPace() {
+  const Beat b = beatNow();
+  String j = "{\"signal\":" + String(b.on) +
+             ",\"refresh_us\":" + String(b.period) + ",\"strays\":" + String(beat.strays) + ",\"jumps\":" + String(beat.jumps) + ",\"planes\":" + String(radar.count) +
+             ",\"frames\":" + String(pace_n) + ",\"one\":" + String(pace_steps[1]) + ",\"two\":" + String(pace_steps[2]) + ",\"more\":" + String(pace_steps[3]) +
+             ",\"busy_us\":" + String(pace_busy / max<uint32_t>(1, pace_n)) + ",\"worst_us\":" + String(pace_worst) + "}";
+  memset(pace_steps, 0, sizeof pace_steps); pace_busy = pace_worst = pace_n = 0;
   server.send(200, "application/json", j);
 }
 
@@ -1547,7 +1901,7 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
   while (frames_sent != frames_out) delay(1);
   picture = 2166136261u;
   scope_copy_cy = scope_trail_cy = scope_trail_px = plan_layout_cy = plan_work_cy = draw_trail_cy = draw_icon_cy = draw_label_cy = 0;
-  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = 0;
+  perf_draw_us = perf_wait_us = perf_diff_us = perf_send_us = perf_sent_px = perf_blocks = perf_frames = perf_plan_us = perf_drawn_cells = perf_help_us = perf_help_strips = 0;
   const uint32_t start = micros();
   uint32_t last = start;
   for (int i = 0; i < n; i++) {
@@ -1570,6 +1924,7 @@ static String benchOne(const BenchScene &scene, BenchRun &b) {
          ",\"copy_us\":" + String(scope_copy_cy / 240 / n) + ",\"trail_us\":" + String(scope_trail_cy / 240 / n) + ",\"trail_px\":" + String(scope_trail_px / n) +
          ",\"layout_us\":" + String(plan_layout_cy / 240 / n) + ",\"work_us\":" + String(plan_work_cy / 240 / n) +
          ",\"trails_us\":" + String(draw_trail_cy / 240 / n) + ",\"icons_us\":" + String(draw_icon_cy / 240 / n) + ",\"labels_us\":" + String(draw_label_cy / 240 / n) +
+         ",\"help_us\":" + String(perf_help_us / n) + ",\"help_strips_x10\":" + String(perf_help_strips * 10 / n) +
          ",\"picture\":\"" + String(picture, HEX) + "\"}";
 }
 
@@ -1584,10 +1939,12 @@ static void hBench() {
   if (server.hasArg("flash")) flash_mode::set(server.arg("flash") != "0");
   if (server.hasArg("fuse")) scope_fuse = server.arg("fuse") != "0";
   if (server.hasArg("glyphs")) glyph_mode = constrain(server.arg("glyphs").toInt(), 0, 2);
+  if (server.hasArg("irq")) { while (frames_sent != frames_out) delay(1); irq_send = server.arg("irq") != "0"; }
+  if (server.hasArg("cores")) two_cores = server.arg("cores") != "1";
   void *mem = heap_caps_malloc(sizeof(BenchRun), MALLOC_CAP_SPIRAM);
   if (!mem) { server.send(503, "text/plain", "no memory"); return; }
   link_wanted = true;                                      // the feed shares a core with the sender: have it stop first
-  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) { delay(20); esp_task_wdt_reset(); }
+  for (uint32_t from = millis(); linksOpen() && millis() - from < 20000; ) { delay(20); esp_task_wdt_reset(); }
   String j = "[";
   {
     Lock lock;
@@ -1626,6 +1983,7 @@ static void hStatus() {
   j += ",\"map\":" + String(radar.map ? "true" : "false") + ",\"map_zoom\":" + String(map_front ? map_front->zoom : -1);
   j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
   j += ",\"time_set\":" + String(time(nullptr) > 1700000000 ? "true" : "false") + ",\"verify_certs\":" + String(verify_certs ? "true" : "false");
+  j += ",\"stack_feed\":" + String(feed_task ? (int)uxTaskGetStackHighWaterMark(feed_task) : 0) + ",\"stack_lookup\":" + String(lookup_task ? (int)uxTaskGetStackHighWaterMark(lookup_task) : 0);
   j += ",\"links_opened\":" + String(links_opened) + ",\"links_reused\":" + String(links_reused);
   j += ",\"fail_code\":" + String(fail_code) + ",\"fail_age_s\":" + String(fail_ms ? (int)((millis() - fail_ms) / 1000) : -1);
   j += ",\"logos\":" + String(logos_loaded) + ",\"logos_missing\":" + String(logos_missing);
@@ -1752,9 +2110,9 @@ static void hPanel() {
 }
 static void hTlsTest() {
   touch();
-  link_wanted = true;                                // there is memory for one secure connection at a time
+  link_wanted = true;                                // leave the memory to this
   bool watched = esp_task_wdt_delete(nullptr) == ESP_OK;    // one slow site can outlast the watchdog, which would restart the radar
-  for (uint32_t from = millis(); link_open && millis() - from < 20000; ) delay(20);
+  for (uint32_t from = millis(); linksOpen() && millis() - from < 20000; ) delay(20);
   static const char *const sites[] = {"https://expired.badssl.com/", "https://self-signed.badssl.com/", "https://wrong.host.badssl.com/",
                                       "https://untrusted-root.badssl.com/", "https://tile.openstreetmap.org/0/0/0.png"};
   String j = String("{\"checking\":") + (verify_certs ? "true" : "false") + ",\"time_set\":" + (time(nullptr) > 1700000000 ? "true" : "false") + ",\"connected\":{";
@@ -1805,6 +2163,7 @@ void setup() {
   if (psramOk()) mbedtls_platform_set_calloc_free(tlsCalloc, free);   // before anything opens a secure connection
   flash_mode::set(true);                                       // four-wire flash reads: the drawing code runs from flash
   radar_mu = xSemaphoreCreateMutex();
+  bool icons_ok = false;
   radar.logos = &device_logos;
   cacheSetup();
   loadConfig();                                                // saved settings, before anything is drawn
@@ -1812,8 +2171,9 @@ void setup() {
     void *mem = heap_caps_malloc(sizeof(ScopeCache), MALLOC_CAP_SPIRAM);
     if (mem) radar.cache = new (mem) ScopeCache();
     uint8_t *icons = (uint8_t *)heap_caps_malloc(ICONS_KEPT * ICON_BYTES, MALLOC_CAP_SPIRAM);
-    if (icons) keepIconsIn(icons, ICONS_KEPT);
+    if (icons) { keepIconsIn(icons, ICONS_KEPT); icons_ok = true; }
   }
+  startEarlyMap(false);
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);                              // keep the buzzer quiet, as stock does
   pinMode(PIN_BTN, INPUT_PULLUP);
 
@@ -1825,6 +2185,7 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("radarmash");
+  WiFi.setSleep(false);                                        // waking the radio three times a second made frames late
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
   snprintf(ap_name, sizeof ap_name, "RadarMASH-%02X%02X", mac[4], mac[5]);
@@ -1836,13 +2197,30 @@ void setup() {
   else { WiFi.begin(WIFI_SSID, WIFI_PASS); have_wifi = true; }   // development build with details compiled in
 #endif
 
+  beatBegin();
   if (cold) { delay(300); panelInit(true); }                   // (before the sender task: nothing else is on the wire yet)
-  free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS, sizeof(StripJob));
+  free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS + 1, sizeof(StripJob));
   for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
-  xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
+  xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 3, nullptr, 0);   // above the helper
+  // The helper needs the kept icons and blips: without them a strip works things out again, which both cores cannot share.
+  if (radar.cache && icons_ok) xTaskCreatePinnedToCore(helperTask, "draw2", 8192, nullptr, 2, &helper, 0);   // above the feed: sharing evenly with it made frames wait during a fetch
   snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
+  while (map_busy && millis() < EARLY_WAIT_MS) delay(1);   // a kept map is nearly done: let it be in the first picture
   drawFrame(!live_mode);
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
+
+  // What "healthy" means here is that frames keep being drawn, so the watchdog watches the main loop. By default it
+  // watches the idle task on the first core instead, but that core is shared by Wi-Fi, the feed, the map and the screen
+  // sender, and when several are busy at once (a scan during a map download, say) idle can go unserved for seconds
+  // without anything being wrong. That reset the device twice.
+  disableCore0WDT();
+  // The idle hook still feeds the watchdog, and each failed try printed an error to the serial port: about 5 ms with
+  // the first core's interrupts off, at every idle moment.
+  esp_log_level_set("*", ESP_LOG_NONE);
+  // Before the wait for Wi-Fi: a map kept from last time is on screen while the network is still being joined.
+  route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  xTaskCreatePinnedToCore(feedTask, "feed", 8192, nullptr, 1, &feed_task, 0);
+  if (psramOk()) xTaskCreatePinnedToCore(lookupTask, "lookup", 8192, nullptr, 1, &lookup_task, 0);
 
   uint32_t t0 = millis();
   while (have_wifi && WiFi.status() != WL_CONNECTED && (hunt.state != hunt.IDLE || millis() - t0 < 25000)) { huntTick(millis()); drawFrame(!live_mode); }
@@ -1910,6 +2288,7 @@ void setup() {
   server.on("/reboot", KEYED(hReboot));
   server.on("/perf", hPerf);
   server.on("/bench", KEYED(hBench));
+  server.on("/pace", KEYED(hPace));
   server.on("/psramtest", KEYED(hPsramTest));
   server.on("/tlstest", KEYED(hTlsTest));
   server.on("/panel", KEYED(hPanel));
@@ -1917,14 +2296,9 @@ void setup() {
   server.on("/stock", KEYED(hStock));
   server.on("/ota", HTTP_POST, hOtaDone, hOtaRaw);     // (the key is checked as the upload starts: see otaRaw)
   server.on("/ota/dry", HTTP_POST, hOtaDone, hOtaDryRaw);
+  server.enableDelay(false);                                   // or every frame with nobody asking waits a millisecond
   server.begin();
-  xTaskCreatePinnedToCore(feedTask, "feed", 12288, nullptr, 1, nullptr, 0);
   last_activity_ms = millis();
-  // What "healthy" means here is that frames keep being drawn, so the watchdog watches the main loop. By default it
-  // watches the idle task on the first core instead, but that core is shared by Wi-Fi, the feed, the map and the screen
-  // sender, and when several are busy at once (a scan during a map download, say) idle can go unserved for seconds
-  // without anything being wrong. That reset the device twice.
-  disableCore0WDT();
   enableLoopWDT();
 }
 
@@ -1946,6 +2320,9 @@ void loop() {
     if (press == Press::Long) markDirty();                   // the range is a setting
   }
   if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }
+
+  static float map_range = radar.range_km;
+  if (radar.range_km != map_range) { Lock lock; if (startEarlyMap(true)) map_range = radar.range_km; }
 
   drawFrame(!live_mode);
   if (still) delay(5);                                       // no sense racing round, keeping the feed from the radar lock

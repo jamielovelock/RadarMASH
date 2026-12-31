@@ -107,13 +107,20 @@ constexpr int MAX_AIRCRAFT = 64;
 extern uint32_t scope_copy_cy, scope_trail_cy, scope_trail_px;   // speed test: cycles spent on the kept background
 extern uint32_t plan_layout_cy, plan_work_cy;                     // and on placing labels and working out each aircraft
 extern uint32_t draw_trail_cy, draw_icon_cy, draw_label_cy;      // and in the strips on aircraft trails, icons, and labels or the tag
+extern int scope_turns;                                              // 0: the faint end of the sweep trail is drawn every frame too
+extern bool scope_smooth;
+extern int scope_line;                                               // how bright the sweep line is, per cent; 0: a thin line, to compare
 extern bool scope_fuse;                                              // /bench?fuse=0 draws the background in two passes, as before
+
+// The light on a shape: one colour, or two while the sweep line is over it (see Split).
+struct Ink { Color col, dark; bool split; };
 
 // What is worked out about an aircraft for a frame, whichever strip is being drawn.
 struct Blip {
   float x, y;                              // where it is on the screen
   bool shown;                              // false if it is outside the outer ring
-  Color col, label, level;                 // icon, callsign and altitude, faded as the sweep has it
+  Ink col, label, level, trail;            // icon, callsign, altitude and trail, faded as the sweep has it
+  bool trail_apart;                        // the trail goes round the centre: each piece of it has its own light
   uint8_t trail_n;                         // points of its trail on the screen, the aircraft itself not counted
   float trail_x[TRAIL_POINTS], trail_y[TRAIL_POINTS];
   int16_t tx0, ty0, tx1, ty1;              // the trail stays within these corners (inclusive)
@@ -121,9 +128,12 @@ struct Blip {
 };
 
 struct ScopeCache {
-  uint16_t bg[SCREEN_W * SCREEN_H];        // the still background, ready to copy
+  uint16_t pictures[2][SCREEN_W * SCREEN_H];
+  uint16_t *bg = pictures[0];              // the still background, ready to copy; the other is where the next one is drawn
   uint16_t bearing[SCREEN_W * SCREEN_H];   // 0..65535 for 0..360 degrees clockwise from up
   uint32_t key = 0;                        // what bg was drawn for
+  uint32_t next_key = 0;                   // and what the next one is being drawn for, a few rows a frame; 0: none
+  int next_rows = 0;                       // how many it has
   bool valid = false, bearings_done = false;
   Blip blips[MAX_AIRCRAFT];                // filled in by a frame's first pass (see CellPlan) and used by every strip after it
 };
@@ -138,6 +148,8 @@ constexpr float RANGES_KM[] = {10, 20, 40, 80, 160};   // the zoom levels a long
 constexpr float AUTO_RANGE_MAX_KM = 80;   // how far out "the range follows the nearest aircraft" looks
 
 struct PageData;                          // see pages.h
+
+struct Sweep;
 
 struct Radar {
   Settings set;
@@ -159,9 +171,11 @@ struct Radar {
   const PageData *pages = nullptr;              // what the other pages draw from, owned by the caller; see pages.h
   char pin_hex[7] = "";                         // when set, the highlight stays on this aircraft instead of cycling
   float sweep_deg = 0;        // current sweep bearing
+  float sweep_step = 0;       // how far it has come since the last frame, in degrees
   uint32_t now_ms = 0, last_cycle_ms = 0;
 
-  void tick(uint32_t now_ms);                   // advance the sweep, the auto-cycle and live aircraft between updates
+  void tick(uint32_t now_ms, uint32_t ahead_us = 0);   // ahead_us: how long after now_ms the frame is seen, for the sweep
+                  // advance the sweep, the auto-cycle and live aircraft between updates
   // Take a fresh list from the feed (it is modified). Trails, routes and the highlight carry over by hex address.
   void update(Aircraft *fresh, int n, uint32_t now_ms);
   void shortPress();                            // highlight the next aircraft in view
@@ -174,7 +188,7 @@ struct Radar {
   bool project(const Aircraft &a, float &x, float &y) const;   // false if outside the outer ring
 
 private:
-  void workOut(const Aircraft &a, bool sel, Blip &b) const;
+  void workOut(const Aircraft &a, bool sel, const Sweep &sweep, Blip &b) const;
   void layoutLabels() const;                    // decides where every label and the tag box go, once per frame
   uint32_t range_auto_ms_ = 0;
   mutable uint32_t layout_key_ = 0;

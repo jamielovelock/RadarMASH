@@ -1,10 +1,15 @@
 // RadarMASH - open firmware for the GeekMagic Radar 360.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../core/map.h"
+#include "../core/quicktile.h"
 #include "../core/radar.h"
 #include "test.h"
+#include <algorithm>
+#include <math.h>
 #include <memory>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <vector>
 
 using namespace rm;
@@ -178,4 +183,71 @@ TEST(radar_draws_over_the_map_the_same_in_strips) {
   std::vector<uint16_t> off(SCREEN_W * SCREEN_H);
   { Canvas c(off.data(), 0, SCREEN_H); r->draw(c); }
   CHECK(off == plain);
+}
+
+// A tile as map servers send it, but packed without squeezing: the reader only sees what the inflater hands it.
+namespace {
+struct StoredInflater : Inflater {                    // our "zlib" is the plain bytes
+  bool feed(const uint8_t *in, size_t n, bool, uint8_t *out, size_t size, size_t &pos) override {
+    if (n > size - pos) return false;
+    memcpy(out + pos, in, n); pos += n; return true;
+  }
+};
+void chunk(std::vector<uint8_t> &f, const char *kind, const std::vector<uint8_t> &d) {
+  const uint32_t n = (uint32_t)d.size();
+  for (int s = 24; s >= 0; s -= 8) f.push_back((uint8_t)(n >> s));
+  f.insert(f.end(), kind, kind + 4); f.insert(f.end(), d.begin(), d.end()); f.insert(f.end(), 4, 0);
+}
+uint8_t dot(int x, int y) { return (uint8_t)(x * 7 + y * 13 + x * y / 50); }
+std::vector<uint8_t> madeTile(int filter, int colour_kind = 3, size_t split = 30000) {
+  std::vector<uint8_t> f = {0x89, 'P', 'N', 'G', 13, 10, 26, 10}, pal, body;
+  chunk(f, "IHDR", {0, 0, 1, 0, 0, 0, 1, 0, 8, (uint8_t)colour_kind, 0, 0, 0});
+  for (int i = 0; i < 256; i++) { pal.push_back((uint8_t)i); pal.push_back((uint8_t)(255 - i)); pal.push_back((uint8_t)(i * 3)); }
+  chunk(f, "PLTE", pal);
+  for (int y = 0; y < TILE_SIZE; y++) {
+    const int k = filter < 5 ? filter : y % 5;
+    body.push_back((uint8_t)k);
+    for (int x = 0; x < TILE_SIZE; x++) {
+      const int a = x ? dot(x - 1, y) : 0, b = y ? dot(x, y - 1) : 0, c = x && y ? dot(x - 1, y - 1) : 0;
+      const int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c), near = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      body.push_back((uint8_t)(dot(x, y) - (k == 0 ? 0 : k == 1 ? a : k == 2 ? b : k == 3 ? (a + b) / 2 : near)));
+    }
+  }
+  for (size_t at = 0; at < body.size(); at += split) chunk(f, "IDAT", std::vector<uint8_t>(body.begin() + at, body.begin() + std::min(body.size(), at + split)));
+  chunk(f, "IEND", {});
+  return f;
+}
+}  // namespace
+
+TEST(quick_tile_reads_every_filter_and_turns_the_rest_down) {
+  std::vector<uint8_t> raw(QUICK_RAW_BYTES);
+  std::vector<uint16_t> out(TILE_SIZE * TILE_SIZE);
+  StoredInflater inf;
+  for (int filter = 0; filter < 6; filter++) {
+    const std::vector<uint8_t> f = madeTile(filter);
+    CHECK(quickTile(f.data(), f.size(), inf, raw.data(), out.data()));
+    int wrong = 0;
+    for (int y = 0; y < TILE_SIZE; y++)
+      for (int x = 0; x < TILE_SIZE; x++) { const int i = dot(x, y); wrong += out[y * TILE_SIZE + x] != rgb(i, 255 - i, (uint8_t)(i * 3)); }
+    CHECK(wrong == 0);
+  }
+  const std::vector<uint8_t> grey = madeTile(0, 0), good = madeTile(5);
+  CHECK(!quickTile(grey.data(), grey.size(), inf, raw.data(), out.data()));
+  for (size_t cut = 0; cut + 20 < good.size(); cut += 997) {          // a download cut short, its memory exactly as long
+    const std::vector<uint8_t> part(good.begin(), good.begin() + cut);
+    CHECK(!quickTile(part.data(), part.size(), inf, raw.data(), out.data()));
+  }
+}
+
+TEST(map_tiles_in_any_order_give_the_same_map) {
+  FakeTiles src;
+  for (float km : RANGES_KM) {
+    const auto want = compose(src, km, MapStyle::Dark);
+    std::unique_ptr<MapImage> m(new MapImage());
+    std::unique_ptr<MapPlan> plan(new MapPlan());
+    planMap(*plan, *m, 51, -1, km, MapStyle::Dark);
+    for (int i = plan->tiles() - 1, x, y; i >= 0; i--) if (plan->where(i, x, y)) drawMapTile(*m, *plan, i, src.tile(plan->zoom, x, y));
+    finishMap(*m, 0);
+    CHECK(memcmp(m->px, want->px, sizeof m->px) == 0);
+  }
 }
