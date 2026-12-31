@@ -109,6 +109,7 @@ extern uint32_t plan_layout_cy, plan_work_cy;                     // and on plac
 extern uint32_t draw_trail_cy, draw_icon_cy, draw_label_cy;      // and in the strips on aircraft trails, icons, and labels or the tag
 extern int scope_turns;                                              // 0: the faint end of the sweep trail is drawn every frame too
 extern bool scope_smooth;
+extern int scope_line;                                               // how bright the sweep line is, per cent; 0: a thin line, to compare
 extern bool scope_fuse;                                              // /bench?fuse=0 draws the background in two passes, as before
 
 // The light on a shape: one colour, or two while the sweep line is over it (see Split).
@@ -170,6 +171,7 @@ struct Radar {
   const PageData *pages = nullptr;              // what the other pages draw from, owned by the caller; see pages.h
   char pin_hex[7] = "";                         // when set, the highlight stays on this aircraft instead of cycling
   float sweep_deg = 0;        // current sweep bearing
+  float sweep_step = 0;       // how far it has come since the last frame, in degrees
   uint32_t now_ms = 0, last_cycle_ms = 0;
 
   void tick(uint32_t now_ms, uint32_t ahead_us = 0);   // ahead_us: how long after now_ms the frame is seen, for the sweep

@@ -23,6 +23,7 @@ static portMUX_TYPE icon_mu = portMUX_INITIALIZER_UNLOCKED;
 namespace rm {
 
 static const float PI_F = 3.14159265f;
+static const float SWEEP_STEP_MAX = 6.0f;                  // after a pause the line does not fill in all it missed
 static float TRAIL_DEG = 100.0f;                    // set from sweep_glow by trailTable()
 static float sweep_glow = 1.0f;                     // set from Settings::sweep_glow by prepare()
 static const uint32_t CYCLE_MS = 5000;
@@ -152,7 +153,11 @@ void Radar::tick(uint32_t t, uint32_t ahead_us) {
     a.lon = a.fix_lon + sin(tr) * km / kx;
   }
   const uint32_t period = (uint32_t)(set.sweep_seconds < 1 ? 1 : set.sweep_seconds) * 1000u;
+  const float was = sweep_deg;
   sweep_deg = fmodf(((float)(t % period) + ahead_us * 0.001f) * 360.0f / (float)period, 360.0f);
+  sweep_step = sweep_deg - was;
+  if (sweep_step < 0) sweep_step += 360.0f;
+  if (sweep_step > SWEEP_STEP_MAX) sweep_step = sweep_step < 180 ? SWEEP_STEP_MAX : 0;
   float x, y;
   if (pin_hex[0]) {                                                  // held on one aircraft: no cycling
     selected = -1;
@@ -298,6 +303,7 @@ static const uint32_t SPREAD = 0x07E0F81F;
 static const uint32_t PARTS[4][4] = {{PART(0), PART(8), PART(2), PART(10)}, {PART(12), PART(4), PART(14), PART(6)},
                                      {PART(3), PART(11), PART(1), PART(9)}, {PART(15), PART(7), PART(13), PART(5)}};
 static const uint32_t NO_PARTS[4] = {0, 0, 0, 0};
+int scope_line = 30;
 bool scope_smooth = true;                                           // false: whole shades only, to compare
 static const int TRAIL_STEPS_MAX = 233;
 static int TRAIL_STEPS = TRAIL_STEPS_MAX;
@@ -593,6 +599,66 @@ static void drawIcon(Canvas &c, Shape shape, float x, float y, float track_deg, 
 // Scale a colour's brightness, 0..1.
 static inline Color dim(Color c, float f) {
   return (Color)(((int)((c >> 11) * f) << 11) | ((int)(((c >> 5) & 63) * f) << 5) | (int)((c & 31) * f));
+}
+
+// The sweep line lights everything it has crossed since the last frame. A thin line would leave gaps between one frame and
+// the next, up to 5 pixels at the rim, and the eye holds on to those as dark spokes. The edges are soft, and each frame's
+// front edge fits the next one's back edge, so together they light every pixel alike.
+HOT static void drawSweepLine(Canvas &c, float deg, float step) {
+  const float a = deg * PI_F / 180.0f, b = (deg - step) * PI_F / 180.0f;
+  const float ax = sinf(a), ay = -cosf(a), bx = sinf(b), by = -cosf(b), R = RADAR_RADIUS;
+  if (c.record || scope_line <= 0) {
+    c.line(CENTRE, CENTRE, CENTRE + ax * R, CENTRE + ay * R, COL_SWEEP);
+    if (scope_line <= 0) return;
+    for (int i = 1; i <= 2; i++) {                                   // the plan needs to know the whole of it
+      const float m = a + (b - a) * 0.5f * i;
+      c.line(CENTRE, CENTRE, CENTRE + sinf(m) * R, CENTRE - cosf(m) * R, COL_SWEEP);
+    }
+    return;
+  }
+  // The sliver's three edges. Along a row everything changes evenly, so whole numbers (16 bits of fraction) step along it.
+  const float px[4] = {0, ax * R, bx * R, 0}, py[4] = {0, ay * R, by * R, 0};
+  float slope[3], top = 0, end = 0;
+  for (int e = 0; e < 3; e++) {
+    const float h = py[e + 1] - py[e];
+    slope[e] = fabsf(h) > 1e-4f ? (px[e + 1] - px[e]) / h : 0;
+    if (py[e] < top) top = py[e];
+    if (py[e] > end) end = py[e];
+  }
+  int y0 = (int)(CENTRE + top) - 1, y1 = (int)(CENTRE + end) + 2;
+  if (y0 < c.y0) y0 = c.y0;
+  if (y1 > c.y0 + c.rows - 1) y1 = c.y0 + c.rows - 1;
+  const int alpha = 256 * scope_line / 100, front_dx = (int)(ay * 65536), back_dx = (int)(by * 65536), out_dx = (int)(ax * 65536);
+  for (int y = y0; y <= y1; y++) {
+    const float dy = y - CENTRE;
+    float lo = 1e9f, hi = -1e9f;                                     // the columns the sliver reaches within a pixel of this row
+    for (int e = 0; e < 3; e++) {
+      const bool down = py[e + 1] > py[e];
+      const float ya = down ? py[e] : py[e + 1], yb = down ? py[e + 1] : py[e];
+      const float from = dy - 1 > ya ? dy - 1 : ya, to = dy + 1 < yb ? dy + 1 : yb;
+      if (from > to) continue;
+      float p = px[e] + (from - py[e]) * slope[e], q = px[e] + (to - py[e]) * slope[e];
+      if (yb - ya <= 1e-4f) { p = px[e]; q = px[e + 1]; }
+      if (p > q) { const float t = p; p = q; q = t; }
+      if (p < lo) lo = p;
+      if (q > hi) hi = q;
+    }
+    if (lo > hi) continue;
+    int x = (int)(CENTRE + lo) - 1, last = (int)(CENTRE + hi) + 2;
+    if (x < 0) x = 0;
+    if (last > SCREEN_W - 1) last = SCREEN_W - 1;
+    const float dx = x - CENTRE;
+    int front = (int)((ay * dx - ax * dy + 0.5f) * 65536), back = (int)((by * dx - bx * dy + 0.5f) * 65536);
+    int out = (int)((ax * dx + ay * dy) * 65536);
+    uint16_t *row = c.row(y);
+    for (; x <= last; x++, front += front_dx, back += back_dx, out += out_dx) {   // behind the front edge, and past the back one
+      if (front <= 0 || out < 0 || out > (int)(R * 65536)) continue;
+      const int b = back > front - 65536 ? front - 65536 : back;     // never thinner than a pixel
+      if (b >= 65536) continue;
+      const int lit = (front > 65536 ? 65536 : front) - (b < 0 ? 0 : b);
+      row[x] = mix(row[x], COL_SWEEP, (lit >> 8) * alpha * 255 >> 16);
+    }
+  }
 }
 
 // How bright something is: full as the sweep crosses it, falling away until the sweep comes round again.
@@ -950,8 +1016,7 @@ HOT void Radar::draw(Canvas &c) const {
   if (underlay && map_credit[0]) c.textCentred(180, 337, map_credit, 1, rgb(150, 150, 150));
 
   if (set.sweep) {
-    float t = sweep_deg * PI_F / 180.0f;
-    c.line(CENTRE, CENTRE, CENTRE + sinf(t) * RADAR_RADIUS, CENTRE - cosf(t) * RADAR_RADIUS, COL_SWEEP);
+    drawSweepLine(c, sweep_deg, sweep_step);
   }
   char label[20];
   if (imperialUnits(set.units)) snprintf(label, sizeof label, "%d mi", distanceMiles(range_km));

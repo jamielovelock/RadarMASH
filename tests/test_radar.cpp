@@ -749,6 +749,42 @@ TEST(taking_turns_leaves_the_faint_end_of_the_trail_a_shade_out_at_most) {
 }
 
 // In whole shades the trail falls in steps that look like dark lines from the centre.
+// The eye adds up the last few frames. The line must not leave dark spokes between one frame and the next.
+TEST(the_line_leaves_no_gaps_between_frames) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  r->set.rings = false;
+  r->set.sweep_glow = 0;                                     // the line by itself
+  const int line = scope_line;
+  float swing[2] = {};
+  for (int wide = 0; wide < 2; wide++) {
+    scope_line = wide ? line : 0;
+    r->tick(100000 + 1000);
+    for (int i = 0; i < 20; i++) r->prepare();
+    double sum[40] = {}; int n[40] = {};
+    for (int k = 0; k < 12; k++) {
+      r->tick(100000 + 1000 + k * 17);                        // 1.53 degrees a frame
+      const Pixels p = renderWhole(*r);
+      for (int y = 0; y < SCREEN_H; y++)
+        for (int x = 0; x < SCREEN_W; x++) {
+          const float dx = x - CENTRE, dy = y - CENTRE, far = sqrtf(dx * dx + dy * dy);
+          const float at = atan2f(dx, -dy) * 57.29578f - 94;   // 94 to 104 degrees: the line has crossed all of it
+          if (at < 0 || at >= 10 || far < 140 || far > 170) continue;
+          sum[(int)(at * 4)] += p[(size_t)y * SCREEN_W + x] >> 5 & 63; n[(int)(at * 4)]++;
+        }
+    }
+    for (int i = 0; i + 6 < 40; i++) {                        // within any one step of the line
+      double lo = 1e9, hi = 0;
+      for (int j = i; j < i + 6; j++) { lo = std::min(lo, sum[j] / n[j]); hi = std::max(hi, sum[j] / n[j]); }
+      swing[wide] = std::max(swing[wide], (float)(hi - lo));
+    }
+  }
+  scope_line = line;
+  if (getenv("SHOW")) printf("swing %.1f thin, %.1f\n", swing[0], swing[1]);
+  CHECK(swing[1] < swing[0] * 0.3f);
+}
+
 TEST(the_trail_fades_evenly) {
   std::unique_ptr<ScopeCache> cache(new ScopeCache());
   auto r = blankRadar();
