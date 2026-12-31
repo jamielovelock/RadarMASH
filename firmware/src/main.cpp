@@ -376,7 +376,8 @@ static void renderFrame() {
   for (int i = 0; i < SCREEN_H / BAND_ROWS; i++) if (plan.dirty[i]) strip_list[n++] = (uint8_t)i;
   if (n) still = false;
   work.store(n << 8);
-  if (two_cores && helper && n > 1) xTaskNotifyGive(helper);
+  // An empty sky is quicker on one core, and the first positions come sooner with the other core left to fetch them.
+  if (two_cores && helper && n > 1 && radar.count) xTaskNotifyGive(helper);
   for (int i; (i = claimStrip()) >= 0;) drawStrip(i, false);
   while (helping.load()) {}                                // the helper finishes the strip it took
   StripJob end{NO_STRIP, 0, true, 0};
@@ -1220,7 +1221,7 @@ static void fetchOneLogo() {
 static void lookUp() {
   updateMap(); fetchOneLogo();                               // these can work from the kept copies before Wi-Fi is up
   if (WiFi.status() != WL_CONNECTED) return;
-  lookupZone();
+  if (!live_mode || feed_ok_ms || feed_errors) lookupZone();   // the first positions go before it: starting two secure connections at once slows both
   if (route_cache && live_mode) lookupRoutes();
 }
 
