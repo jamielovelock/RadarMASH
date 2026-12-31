@@ -362,6 +362,25 @@ HOT static void helperTask(void *) {
   }
 }
 
+// The panel shows its picture from left to right, and a strip sent after it has passed still shows the sweep where it was:
+// the line and the glow behind it look broken. So on the left half of its turn the strip where the
+// sweep reaches furthest to the left goes out first. (On the right there is time enough, and from the top down is quicker.)
+static const int GLOW_DEG = 30;                            // how much of the glow counts: the rest changes too little to see
+static uint32_t stripOrder() {
+  static const int N = SCREEN_H / BAND_ROWS;
+  int16_t reach[N];
+  std::fill(reach, reach + N, (int16_t)SCREEN_W);
+  if (radar.set.sweep && radar.sweep_deg > 180)
+    for (int d = 0; d <= GLOW_DEG; d += 10) {
+      const float a = (radar.sweep_deg - d) * PI / 180.0f, sx = sinf(a), sy = -cosf(a);
+      for (int r = 0; r <= (int)RADAR_RADIUS; r += 12) { int16_t &to = reach[(int)(CENTRE + sy * r) / BAND_ROWS]; to = min(to, (int16_t)(CENTRE + sx * r)); }
+    }
+  uint32_t n = 0;
+  for (int i = 0; i < N; i++) if (plan.dirty[i]) strip_list[n++] = (uint8_t)i;
+  std::stable_sort(strip_list, strip_list + n, [&](uint8_t p, uint8_t q) { return reach[p] < reach[q]; });
+  return n;
+}
+
 static void renderFrame() {
   still = true;
   radar.prepare();
@@ -372,8 +391,7 @@ static void renderFrame() {
   plan.finish();
   perf_plan_us += micros() - p;
   frames_out = frames_out + 1;
-  uint32_t n = 0;
-  for (int i = 0; i < SCREEN_H / BAND_ROWS; i++) if (plan.dirty[i]) strip_list[n++] = (uint8_t)i;
+  const uint32_t n = stripOrder();
   if (n) still = false;
   work.store(n << 8);
   // An empty sky is quicker on one core, and the first positions come sooner with the other core left to fetch them.
@@ -422,6 +440,11 @@ static Beat beatNow() {
 static const uint32_t PACE_SLACK = 80;                     // how late a frame may start and still count as on time, percent of a refresh
 static uint32_t pace_steps[4] = {}, pace_busy = 0, pace_worst = 0, pace_n = 0;   // frames by refreshes moved on (3: more); time a frame takes
 
+// How long before a refresh a frame starts, us: the sweep is then sent before the panel comes to it, but not so early that
+// the panel is still showing that part of the picture before. It comes to the left side first.
+static const int HEAD_START = 9000, HEAD_SWING = 3000;
+static int32_t headStart() { return HEAD_START - (radar.set.sweep ? (int32_t)(HEAD_SWING * sinf(radar.sweep_deg * PI / 180.0f)) : 0); }
+
 // Waits until the next frame is due, and returns how many microseconds from now it will be seen. A frame that runs over is made up for by
 // starting the next one straight away: only when that is not enough is a refresh missed out.
 static uint32_t nextFrame() {
@@ -433,8 +456,11 @@ static uint32_t nextFrame() {
   const int32_t wait = (int32_t)(next - 1 - b.count);
   if (wait > 3 || wait < -3) next = b.count + 1;           // a long stop, or the first frame
   else if (wait > 0) {
-    while ((b = beatNow(), (int32_t)(next - 1 - b.count) > 0)) {
-      const uint32_t left = b.period - min(b.since, b.period);
+    const int32_t head = headStart();
+    for (;;) {
+      b = beatNow();
+      const int32_t left = (int32_t)(next - 1 - b.count) * (int32_t)b.period - (int32_t)b.since - head;
+      if (left <= 0) break;
       if (left > 2500) vTaskDelay(pdMS_TO_TICKS((left - 1500) / 1000));
     }
   } else while ((int32_t)(b.count + 1 - next) * (int32_t)b.period + (int32_t)b.since > (int32_t)(b.period * PACE_SLACK / 100)) next++;
