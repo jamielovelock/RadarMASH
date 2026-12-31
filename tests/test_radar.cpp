@@ -608,6 +608,7 @@ TEST(only_the_columns_that_changed_are_sent) {
 }
 
 TEST(drawing_only_what_changed_gives_the_same_picture) {
+  struct EveryFrame { EveryFrame() { scope_turns = 0; } ~EveryFrame() { scope_turns = 1; } } whole_trail;
   std::unique_ptr<ScopeCache> cache(new ScopeCache());
   std::unique_ptr<Logo> logo(new Logo());
   for (int i = 0; i < LOGO_SIZE * LOGO_SIZE; i++) { logo->px[i] = (uint16_t)(i * 37); logo->alpha[i] = (uint8_t)(i * 5); }
@@ -715,3 +716,35 @@ TEST(light_runs_on_evenly_as_the_line_comes_and_goes) {
   }
   CHECK(crossings > 5);
 }
+TEST(taking_turns_leaves_the_faint_end_of_the_trail_a_shade_out_at_most) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  Screen screen;
+  int most = 0, near = 0;
+  long drawn[2] = {};
+  for (int turns = 1; turns >= 0; turns--) {
+    scope_turns = turns;
+    for (int i = 0; i < 240; i++) {
+      r->tick(100000 + (uint32_t)i * 17);
+      screen.frame(*r);
+      drawn[turns] += screen.drawn;
+      const Pixels whole = renderWhole(*r);
+      for (int y = 0; y < SCREEN_H; y++)
+        for (int x = 0; x < SCREEN_W; x++) {
+          const uint16_t a = screen.shown[(size_t)y * SCREEN_W + x], b = whole[(size_t)y * SCREEN_W + x];
+          if (a == b) continue;
+          const int off = std::max(std::max(abs((a >> 11) - (b >> 11)), abs((a >> 5 & 63) - (b >> 5 & 63))), abs((a & 31) - (b & 31)));
+          most = std::max(most, off);
+          float behind = r->sweep_deg - atan2f(x - CENTRE, CENTRE - y) * 57.29578f;
+          behind -= 360.0f * floorf(behind / 360.0f);
+          if (behind < 29) near++;
+        }
+    }
+  }
+  if (getenv("SHOW")) printf("most %d near %d drawn %ld of %ld\n", most, near, drawn[1], drawn[0]);
+  CHECK(most <= 2);                                       // of the 64 shades of green
+  CHECK(near == 0);
+  CHECK(drawn[1] < drawn[0] * 85 / 100);
+}
+

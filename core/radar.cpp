@@ -341,6 +341,29 @@ struct Wedge {
   }
 };
 
+// Further behind the sweep the trail changes by less than a shade a frame. Cells there take turns: each is drawn again
+// only when the sweep has moved on by this many degrees. The bright part is drawn every frame.
+int scope_turns = 1;                                                // 0: every cell in every frame, to compare
+static float turnDeg(float behind) { return behind < 30 ? 0 : behind < 55 ? 3.2f : 4.8f; }
+
+// How far behind the sweep the nearest corner of a cell is, in degrees; 0 if the sweep is over it.
+static float cellBehind(int cx, int cy, float sweep_deg) {
+  static float corner[CELLS_Y + 1][CELLS_X + 1];
+  static bool known = false;
+  if (!known) {
+    for (int y = 0; y <= CELLS_Y; y++) for (int x = 0; x <= CELLS_X; x++) corner[y][x] = atan2f(x * CELL_W - CENTRE, CENTRE - y * CELL_H) * 180.0f / PI_F;
+    known = true;
+  }
+  float least = 360;
+  for (int i = 0; i < 4; i++) {
+    float d = sweep_deg - corner[cy + (i >> 1)][cx + (i & 1)];
+    d -= 360.0f * floorf(d / 360.0f);
+    if (d > 180) return 0;
+    if (d < least) least = d;
+  }
+  return least;
+}
+
 static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float sweep_deg) {
   p.touch(0, 0, SCREEN_W - 1, SCREEN_H - 1, mixIn(20, cache.key));
   trailTable();
@@ -351,7 +374,13 @@ static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float 
     int lo = SCREEN_W, hi = -1, x0, x1;
     for (int y = top; y < top + CELL_H; y++)
       if (wedge.span(y, x0, x1)) { if (x0 < lo) lo = x0; if (x1 > hi) hi = x1; }
-    if (lo <= hi) p.touch(lo, top, hi, top, h);
+    if (lo > hi) continue;
+    const int cy = top / CELL_H;
+    for (int cx = lo / CELL_W; cx <= hi / CELL_W; cx++) {
+      const float step = scope_turns ? turnDeg(cellBehind(cx, cy, sweep_deg)) : 0;
+      const uint32_t turn = step > 0 ? mixIn(22, (uint32_t)(int)floorf(sweep_deg / step + ((cx + cy) & 1) * 0.5f)) : h;
+      p.touch(cx * CELL_W, top, cx * CELL_W, top, turn);
+    }
   }
 }
 
