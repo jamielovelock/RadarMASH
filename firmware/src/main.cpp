@@ -2185,6 +2185,7 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("radarmash");
+  WiFi.setSleep(false);                                        // waking the radio three times a second made frames late
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
   snprintf(ap_name, sizeof ap_name, "RadarMASH-%02X%02X", mac[4], mac[5]);
@@ -2295,6 +2296,7 @@ void setup() {
   server.on("/stock", KEYED(hStock));
   server.on("/ota", HTTP_POST, hOtaDone, hOtaRaw);     // (the key is checked as the upload starts: see otaRaw)
   server.on("/ota/dry", HTTP_POST, hOtaDone, hOtaDryRaw);
+  server.enableDelay(false);                                   // or every frame with nobody asking waits a millisecond
   server.begin();
   last_activity_ms = millis();
   enableLoopWDT();
