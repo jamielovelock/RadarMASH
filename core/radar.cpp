@@ -292,6 +292,13 @@ void Radar::prepare() {
 // The three colours are spread out over 32 bits with a spare bit above each, so one addition does all three and any that
 // went over the top can be seen at a glance.
 static const uint32_t SPREAD = 0x07E0F81F;
+// The four bits below each colour hold parts of a shade. Whole shades alone fall in steps whose edges show as dark lines
+// from the centre; a different part added at each pixel of a 4 x 4 pattern turns them into an even fade.
+#define PART(n) ((uint32_t)(n) << 21 | (uint32_t)(n) << 11 | (uint32_t)(n))
+static const uint32_t PARTS[4][4] = {{PART(0), PART(8), PART(2), PART(10)}, {PART(12), PART(4), PART(14), PART(6)},
+                                     {PART(3), PART(11), PART(1), PART(9)}, {PART(15), PART(7), PART(13), PART(5)}};
+static const uint32_t NO_PARTS[4] = {0, 0, 0, 0};
+bool scope_smooth = true;                                           // false: whole shades only, to compare
 static const int TRAIL_STEPS_MAX = 233;
 static int TRAIL_STEPS = TRAIL_STEPS_MAX;
 static float TRAIL_SHOWS_DEG = 83.0f;                      // a little over TRAIL_STEPS, as the kept bearings are not exact
@@ -305,9 +312,9 @@ static const uint32_t *trailTable() {
     TRAIL_SHOWS_DEG = g >= 1 ? 83.0f : 83.0f * g + 1.0f;
     for (int i = 0; i <= TRAIL_STEPS_MAX; i++) table[i] = 0;
     for (int i = 0; i < TRAIL_STEPS; i++) {
-      float t = 1.0f - i * 360.0f / 1024.0f / TRAIL_DEG;
-      uint32_t v = (uint8_t)(t * t * 120.0f);
-      table[i] = (v / 80) << 11 | (v / 4) << 21 | v * 9 / 160;        // the scope's green tint
+      const float t = 1.0f - i * 360.0f / 1024.0f / TRAIL_DEG, end = 1.0f - TRAIL_STEPS * 360.0f / 1024.0f / TRAIL_DEG;
+      const float v = (t * t - end * end) / (1.0f - end * end) * 120.0f;    // nothing left at the end
+      table[i] = (uint32_t)(v / 80 * 32) << 10 | (uint32_t)(v / 4 * 16) << 21 | (uint32_t)(v * 9 / 160 * 16);   // the scope's green tint
     }
     done_for = sweep_glow;
   }
@@ -388,12 +395,13 @@ static void recordScope(CellPlan &p, const ScopeCache &cache, bool sweep, float 
 // Black stays black, as it is outside the glass.
 HOT static inline uint32_t trailed(uint32_t p, uint32_t add) {
   if (!p) return 0;
-  p = ((p | p << 16) & SPREAD) + add;
-  if (__builtin_expect(p & 0x08010020u, 0)) {                     // a colour went over the top: hold it at full
-    uint32_t over = p & 0x08010020u, g = over & 0x08000000u, rb = over & 0x00010020u;
+  p = ((p | p << 16) & SPREAD) << 4;
+  p += add;
+  if (__builtin_expect(p & 0x80100200u, 0)) {                     // a colour went over the top: hold it at full
+    uint32_t over = p & 0x80100200u, g = over & 0x80000000u, rb = over & 0x00100200u;
     p |= (g - (g >> 6)) | (rb - (rb >> 5));
   }
-  p &= SPREAD;
+  p = p >> 4 & SPREAD;
   return (p | p >> 16) & 0xFFFF;
 }
 
@@ -430,12 +438,20 @@ HOT static void drawScopeCached(Canvas &c, const ScopeCache &cache, bool sweep, 
     ADD(scope_copy_cy, t1 - t0);
     if (!trail_row) continue;
     const uint16_t *bearing = cache.bearing + y * SCREEN_W;
+    const uint32_t *part = scope_smooth ? PARTS[y & 3] : NO_PARTS;
     ADD(scope_trail_px, (uint32_t)(x1 - x0 + 1));
-    for (int x = x0; x <= x1; x++) {                                // no tests: past the trail the table adds nothing
+    const uint16_t *from = fuse ? bg : row;
+    const uint32_t p0 = part[x0 & 3], p1 = part[(x0 + 1) & 3], p2 = part[(x0 + 2) & 3], p3 = part[(x0 + 3) & 3];
+    const auto one = [&](int x, uint32_t p) __attribute__((always_inline)) {   // past the trail the table adds nothing
       unsigned behind = (uint16_t)(sweep16 - bearing[x]) >> 6;
-      if (behind > (unsigned)TRAIL_STEPS) behind = TRAIL_STEPS;
-      row[x] = (uint16_t)trailed(fuse ? bg[x] : row[x], trail[behind]);
-    }
+      if (behind > (unsigned)TRAIL_STEPS_MAX) behind = TRAIL_STEPS_MAX;
+      row[x] = (uint16_t)trailed(from[x], trail[behind] + p);
+    };
+    int x = x0;
+    for (; x + 3 <= x1; x += 4) { one(x, p0); one(x + 1, p1); one(x + 2, p2); one(x + 3, p3); }   // the pattern stays in registers
+    if (x <= x1) one(x, p0);
+    if (x + 1 <= x1) one(x + 1, p1);
+    if (x + 2 <= x1) one(x + 2, p2);
     ADD(scope_trail_cy, CYCLES() - t1);
   }
 }

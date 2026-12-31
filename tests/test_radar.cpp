@@ -748,3 +748,30 @@ TEST(taking_turns_leaves_the_faint_end_of_the_trail_a_shade_out_at_most) {
   CHECK(drawn[1] < drawn[0] * 85 / 100);
 }
 
+// In whole shades the trail falls in steps that look like dark lines from the centre.
+TEST(the_trail_fades_evenly) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  r->set.rings = false;
+  float worst[2] = {};
+  for (int smooth = 0; smooth < 2; smooth++) {
+    scope_smooth = smooth;
+    r->tick(100000 + 1375);                               // the line at 123.75 degrees, off the axes
+    for (int i = 0; i < 20; i++) r->prepare();             // until the kept background is there
+    const Pixels p = renderWhole(*r);
+    double sum[160] = {}; int n[160] = {};                // green light by half degrees behind the line
+    for (int y = 0; y < SCREEN_H; y++)
+      for (int x = 0; x < SCREEN_W; x++) {
+        const float dx = x - CENTRE, dy = y - CENTRE, far = sqrtf(dx * dx + dy * dy);
+        float behind = r->sweep_deg - atan2f(dx, -dy) * 57.29578f;
+        if (behind < 2 || behind >= 75 || far < 60 || far > 160 || fabsf(dx) < 4 || fabsf(dy) < 4) continue;
+        sum[(int)(behind * 2)] += p[(size_t)y * SCREEN_W + x] >> 5 & 63; n[(int)(behind * 2)]++;
+      }
+    for (int i = 5; i < 160; i++)
+      if (n[i] > 40 && n[i - 1] > 40) worst[smooth] = std::max(worst[smooth], (float)fabs(sum[i] / n[i] - sum[i - 1] / n[i - 1]));
+  }
+  if (getenv("SHOW")) printf("steps %.2f, %.2f smooth\n", worst[0], worst[1]);
+  CHECK(worst[0] > 0.6f);
+  CHECK(worst[1] < 0.5f);
+}
