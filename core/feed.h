@@ -24,7 +24,8 @@ Shape shapeFor(const char *category, const char *type, int db_flags);
 
 // Read a positions reply into `out`. Keeps the `max` aircraft nearest home if there are more. Returns how many were
 // stored, or -1 if the text is not a usable reply. Aircraft on the ground are dropped unless include_ground.
-int parseAircraft(const char *text, size_t len, double home_lat, double home_lon, bool include_ground, Aircraft *out, int max);
+// When alt_geom is true, geometric altitude (WGS84) is preferred over barometric altitude when reported.
+int parseAircraft(const char *text, size_t len, double home_lat, double home_lon, bool include_ground, Aircraft *out, int max, bool alt_geom = false);
 
 struct RouteInfo {
   char airline[26] = "";

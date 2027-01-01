@@ -109,7 +109,18 @@ struct Canvas {
   void text(int x, int y, const char *s, int size, Color c);
   void textCentred(int cx, int y, const char *s, int size, Color c);
   static int textWidth(const char *s, int size);
+
+  // Continuously scaled text of pixel height target_h (used for the clock slider, e.g. 10..40 px).
+  // Delegates straight to text() when target_h matches the selected font tier's native height.
+  void textScaled(int x, int y, const char *s, int target_h, Color c);
+  void textScaledCentred(int cx, int y, const char *s, int target_h, Color c);
+  static int textScaledWidth(const char *s, int target_h);
 };
+
+// Rasterize continuously scaled text into an 8-bit alpha mask (0..255/px) with `pad` transparent px on each side.
+// Returns false if empty or larger than max_w x max_h. (ox, oy) offsets mask (0,0) from pen origin (x,y).
+bool rasterizeTextScaledAlpha(const char *s, int target_h, uint8_t *out, int max_w, int max_h,
+                              int &ox, int &oy, int &w, int &h, int pad);
 
 extern int glyph_mode;                // 0 packed font bitmaps, 1 decoded runs (same picture), 2 runs with a 5-bit blend
 extern void *(*glyph_alloc)(size_t);  // where the runs go (PSRAM on the device)

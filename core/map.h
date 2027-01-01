@@ -45,6 +45,7 @@ struct MapImage {
 };
 
 // Fill `out` for this home and range. Returns the number of tiles that were missing (their area is left black).
-int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon, float range_km, MapStyle style, int detail = 0);
+// manual_zoom 1..17 overrides zoomForRange when set.
+int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon, float range_km, MapStyle style, int detail = 0, int manual_zoom = 0);
 
 }  // namespace rm

@@ -2,148 +2,1901 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RadarMASH settings</title>
+<title>RadarMASH</title>
 <style>
-  :root { color-scheme: light dark; --bg:#f4f5f7; --card:#fff; --ink:#1c1f24; --dim:#6b7280; --line:#d9dce1; --accent:#0a8f5b; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --card:#1e2126; --ink:#e6e8eb; --dim:#9aa1ab; --line:#33383f; --accent:#35c98a; } }
-  body { margin:0; padding:16px; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui,sans-serif; }
-  main { max-width:44em; margin:0 auto; }
-  h1 { font-size:20px; margin:4px 0 2px; } h2 { font-size:15px; margin:0 0 10px; }
-  #status { color:var(--dim); margin:0 0 14px; min-height:1.4em; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:0 0 14px; }
-  .row { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; margin:8px 0; }
-  .row > span:first-child { flex:0 0 9.5em; color:var(--dim); }
-  .checks { display:grid; grid-template-columns:repeat(auto-fill,minmax(11em,1fr)); gap:6px 12px; }
-  input[type=text], input[type=number], select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:5px 8px; }
-  input[type=text] { flex:1 1 14em; min-width:0; } input[type=number] { width:6.5em; }
-  input[type=range] { flex:1 1 10em; accent-color:var(--accent); } input[type=checkbox] { accent-color:var(--accent); }
-  button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; }
-  button.go { background:var(--accent); border-color:var(--accent); color:#fff; }
-  small { color:var(--dim); } .hint { margin:6px 0 0; color:var(--dim); font-size:13px; }
-  #pick { position:relative; height:280px; margin:10px 0 6px; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#aad3df;
-          touch-action:none; cursor:grab; user-select:none; }
-  #pick.drag { cursor:grabbing; } #pick img { position:absolute; width:256px; height:256px; pointer-events:none; }
-  #pick .ring { position:absolute; left:50%; top:50%; border:2px solid #0a8f5b; border-radius:50%; background:rgba(10,143,91,.08); transform:translate(-50%,-50%); pointer-events:none; }
-  #pick .cross { position:absolute; left:50%; top:50%; width:22px; height:22px; margin:-11px 0 0 -11px; pointer-events:none;
-                 background:linear-gradient(#d00,#d00) center/2px 100% no-repeat, linear-gradient(#d00,#d00) center/100% 2px no-repeat; }
-  #pick .zoom { position:absolute; right:8px; top:8px; display:flex; flex-direction:column; gap:4px; }
-  #pick .zoom button { width:30px; padding:2px 0; background:#fff; color:#111; border-color:#999; }
-  #pick .credit { position:absolute; right:0; bottom:0; padding:1px 5px; font-size:11px; background:rgba(255,255,255,.75); color:#222; }
-  #pick .credit a { color:inherit; }
-  [hidden] { display:none !important; } code { font-size:13px; word-break:break-all; }
-  #saved { float:right; color:var(--accent); opacity:0; transition:opacity .3s; } #saved.on { opacity:1; }
+  :root {
+    color-scheme: dark;
+    --bg: #07100f;
+    --card: #0d1a19;
+    --line: #203b37;
+    --line-soft: #172d29;
+    --mint: #5fffd2;
+    --mint-dim: rgba(95, 255, 210, .14);
+    --text: #e8fff9;
+    --muted: #88aaa2;
+    --warn: #ffd65a;
+    --danger: #ff7c7c;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 50% -20%, #173c36, #07100f 44%);
+    background-attachment: fixed;
+    font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--text);
+    min-height: 100vh;
+  }
+  a { color: var(--mint); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code {
+    font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #071210;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 1px 6px;
+    color: var(--mint);
+    white-space: nowrap;
+  }
+  code.url { white-space: normal; overflow-wrap: anywhere; }
+  pre.codeblock {
+    margin: 8px 0 0;
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #050c0b;
+    color: #c9fff0;
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  main { max-width: 780px; margin: 0 auto; padding: 24px 16px 76px; }
+  header { display: flex; align-items: center; gap: 13px; margin: 0 4px 18px; flex-wrap: wrap; }
+  .logo {
+    width: 48px; height: 48px; flex: 0 0 48px;
+    border: 1px solid var(--mint); border-radius: 50%;
+    display: grid; place-items: center;
+    color: var(--mint); background: rgba(16, 36, 33, .6);
+    box-shadow: 0 0 24px rgba(95, 255, 210, .2);
+  }
+  header h1 { font-size: 23px; margin: 0; letter-spacing: .04em; line-height: 1.15; }
+  header .sub { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+  .hstatus { margin-left: auto; text-align: right; font-size: 12px; color: var(--muted); }
+  .hstatus .line1 { display: flex; align-items: center; justify-content: flex-end; gap: 7px; color: var(--text); font-weight: 500; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+  .dot.on { background: var(--mint); box-shadow: 0 0 10px var(--mint); }
+  .dot.err { background: var(--danger); box-shadow: 0 0 10px var(--danger); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; font-weight: 600; letter-spacing: .03em;
+    padding: 2px 9px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); background: #0a1715;
+    white-space: nowrap;
+  }
+  .pill.sse { color: var(--mint); border-color: rgba(95, 255, 210, .45); background: var(--mint-dim); }
+  .pill.poll { color: var(--warn); border-color: rgba(255, 214, 90, .45); background: rgba(255, 214, 90, .09); }
+  .pill.auto { color: #b7d7ff; border-color: rgba(183, 215, 255, .4); background: rgba(183, 215, 255, .08); }
+  .pill.key { color: #d8b8ff; border-color: rgba(216, 184, 255, .4); background: rgba(216, 184, 255, .08); }
+  nav.tabs {
+    position: sticky; top: 10px; z-index: 30;
+    display: flex; gap: 3px; padding: 4px;
+    background: rgba(9, 20, 18, .92);
+    border: 1px solid var(--line); border-radius: 13px;
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    margin-bottom: 14px; overflow-x: auto; scrollbar-width: none;
+  }
+  nav.tabs::-webkit-scrollbar { display: none; }
+  nav.tabs button {
+    flex: 1 0 auto; background: none; border: 0; color: var(--muted); outline: none;
+    font: inherit; font-weight: 600; padding: 9px 10px; border-radius: 9px;
+    cursor: pointer; white-space: nowrap; transition: background .15s, color .15s;
+  }
+  nav.tabs button:focus-visible { box-shadow: inset 0 0 0 1px var(--mint); }
+  nav.tabs button:hover { color: var(--text); }
+  nav.tabs button.on { background: #18302c; color: var(--mint); box-shadow: inset 0 0 0 1px rgba(95, 255, 210, .18); }
+  .tab { display: none; }
+  .tab.on { display: block; }
+  .card {
+    background: linear-gradient(145deg, #10201e, #0b1716);
+    border: 1px solid var(--line); border-radius: 16px;
+    padding: 18px; margin: 12px 0;
+    box-shadow: 0 12px 35px rgba(0, 0, 0, .32);
+  }
+  .card h2 {
+    font-size: 13px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--mint); margin: 0 0 16px;
+    display: flex; align-items: center; justify-content: flex-start; gap: 8px; flex-wrap: wrap;
+  }
+  .card h2 .pill, .card h2 .h2-right { margin-left: auto; }
+  .card h3 { font-size: 13px; color: var(--text); margin: 16px 0 6px; letter-spacing: .02em; }
+  .divider { border: 0; border-top: 1px solid var(--line); margin: 16px 0 14px; }
+  .subhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .subhead strong { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--mint); }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .full { grid-column: 1 / -1; }
+  label.field { display: block; color: var(--muted); font-size: 12px; min-width: 0; }
+  .field-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .field-head b { color: var(--text); font-variant-numeric: tabular-nums; font-weight: 600; }
+  input[type=text], input[type=password], input[type=number], input[type=time], select {
+    box-sizing: border-box; min-width: 0; width: 100%; margin-top: 6px;
+    border: 1px solid #294641; background: #071210; color: var(--text);
+    padding: 10px 12px; border-radius: 9px; outline: none; font: inherit;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input[type=text]:focus, input[type=password]:focus, input[type=number]:focus, input[type=time]:focus, select:focus {
+    border-color: var(--mint); box-shadow: 0 0 0 2px var(--mint-dim);
+  }
+  input[type=range] { width: 100%; margin-top: 8px; padding: 0; accent-color: var(--mint); }
+  input:disabled { opacity: .45; }
+  .inline { display: flex; gap: 8px; align-items: stretch; margin-top: 6px; flex-wrap: wrap; }
+  .inline > input, .inline > select { margin-top: 0; flex: 1 1 140px; }
+  .inline > button { white-space: nowrap; }
+  .range-mix { display: flex; align-items: center; gap: 12px; margin-top: 6px; }
+  .range-mix input[type=range] { margin-top: 0; flex: 1; }
+  .range-mix input[type=number] { margin-top: 0; width: 92px; flex: 0 0 92px; text-align: right; }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .presets button {
+    border: 1px solid #294641; background: #071210; color: var(--muted);
+    border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .presets button:hover { border-color: var(--mint); color: var(--text); }
+  .presets button.on { background: var(--mint-dim); border-color: var(--mint); color: var(--mint); font-weight: 600; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  button.primary, button.secondary, button.danger {
+    font: inherit; border-radius: 10px; padding: 10px 15px; cursor: pointer;
+    transition: filter .15s, border-color .15s, background .15s;
+  }
+  button.primary { border: 0; background: var(--mint); color: #052019; font-weight: 700; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.secondary { border: 1px solid #385c55; background: #10211e; color: var(--text); font-weight: 500; }
+  button.secondary:hover:not(:disabled) { border-color: var(--mint); background: #142c28; }
+  button.danger { border: 1px solid #9b4c4c; color: #ffb4b4; background: #2a1111; font-weight: 600; }
+  button.danger:hover:not(:disabled) { border-color: var(--danger); background: #381616; }
+  button.sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .item-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .list-item {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 12px; border-radius: 11px;
+    background: #071210; border: 1px solid var(--line-soft);
+    transition: border-color .15s, background .15s;
+  }
+  .list-item.active {
+    border-color: rgba(95, 255, 210, .55);
+    background: linear-gradient(145deg, rgba(20, 52, 46, .75), rgba(7, 18, 16, .95));
+  }
+  .item-meta { flex: 1 1 240px; min-width: 0; }
+  .item-name { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; color: var(--text); flex-wrap: wrap; }
+  .item-sub { font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); overflow-wrap: anywhere; margin-top: 2px; }
+  .item-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .item-form {
+    margin-top: 10px; padding: 14px; border-radius: 12px;
+    background: #091715; border: 1px dashed rgba(95, 255, 210, .38);
+  }
+  .switches { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+  label.sw {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 12px; background: #0a1514; border: 1px solid var(--line-soft);
+    border-radius: 10px; cursor: pointer; font-size: 13px; color: var(--text);
+    transition: border-color .15s, background .15s;
+  }
+  label.sw:hover { border-color: var(--line); background: #0e1c1a; }
+  label.sw > span { min-width: 0; }
+  label.sw .sw-box { position: relative; width: 42px; height: 24px; flex: 0 0 42px; display: inline-block; }
+  label.sw input { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
+  label.sw .sw-track {
+    position: absolute; inset: 0; border-radius: 999px;
+    background: #1a2d2a; border: 1px solid #2e4c47;
+    transition: background .18s, border-color .18s, box-shadow .18s;
+  }
+  label.sw .sw-track::before {
+    content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+    border-radius: 50%; background: #9dbab3;
+    transition: transform .18s, background .18s;
+  }
+  label.sw input:checked + .sw-track {
+    background: rgba(95, 255, 210, .24); border-color: var(--mint);
+    box-shadow: 0 0 10px rgba(95, 255, 210, .22);
+  }
+  label.sw input:checked + .sw-track::before { transform: translateX(18px); background: var(--mint); }
+  label.sw input:focus-visible + .sw-track { outline: 2px solid var(--mint); outline-offset: 2px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 9px; margin-top: 12px; }
+  .stats.s3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .stats.s4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .stat { background: #071210; border: 1px solid var(--line-soft); border-radius: 10px; padding: 9px 11px; }
+  .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .stat .v { font-size: 16px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; color: var(--text); }
+  .stat .v.mint { color: var(--mint); }
+  .stat .v.warn { color: var(--warn); }
+  .note { color: var(--muted); font-size: 12px; line-height: 1.55; margin: 8px 0 0; }
+  .alert-box {
+    border: 1px solid rgba(255, 214, 90, .45); background: rgba(255, 214, 90, .08);
+    border-radius: 12px; padding: 12px 14px; color: var(--warn); font-size: 13px; margin-bottom: 12px;
+  }
+  #pick {
+    position: relative; height: 290px; margin: 12px 0 6px;
+    border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+    background: #06140c; touch-action: none; cursor: grab; user-select: none;
+  }
+  #pick.drag { cursor: grabbing; }
+  #pick img {
+    position: absolute; width: 256px; height: 256px; pointer-events: none;
+    filter: grayscale(1) invert(1) contrast(1.08) sepia(1) hue-rotate(88deg) saturate(2.6) brightness(.78);
+    transition: filter .18s ease;
+  }
+  #pick.light { background: #e8ecef; }
+  #pick.light img { filter: brightness(.92) contrast(1.04); }
+  #pick .ring {
+    position: absolute; left: 50%; top: 50%; border: 2px solid var(--mint); border-radius: 50%;
+    background: rgba(95, 255, 210, .09); transform: translate(-50%, -50%); pointer-events: none;
+  }
+  #pick .cross {
+    position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; pointer-events: none;
+    background: linear-gradient(#ff5c5c, #ff5c5c) center/2px 100% no-repeat, linear-gradient(#ff5c5c, #ff5c5c) center/100% 2px no-repeat;
+  }
+  #pick .zoom { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; gap: 5px; }
+  #pick .zoom button {
+    width: 34px; height: 34px; border-radius: 9px; padding: 0; font-size: 18px;
+    background: rgba(7, 16, 15, .88); color: var(--mint); border: 1px solid var(--line); cursor: pointer;
+  }
+  #pick .credit {
+    position: absolute; right: 0; bottom: 0; padding: 2px 7px; font-size: 11px;
+    background: rgba(7, 16, 15, .78); color: var(--muted);
+  }
+  #pick .credit a { color: var(--text); }
+  .tbl-wrap { overflow-x: auto; margin-top: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--line-soft); vertical-align: top; overflow-wrap: anywhere; }
+  td code { white-space: normal; overflow-wrap: anywhere; }
+  th { color: var(--mint); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-bottom-color: var(--line); }
+  td.m { font-weight: 700; white-space: nowrap; color: var(--warn); }
+  td.m.get { color: var(--mint); }
+  td.auth { white-space: nowrap; color: var(--muted); }
+  .help-list { margin: 0; padding-left: 20px; color: var(--muted); line-height: 1.75; }
+  .help-list strong, .faq strong { color: var(--text); }
+  .faq { padding: 13px 0; border-top: 1px solid var(--line); color: var(--muted); line-height: 1.6; }
+  .faq:first-of-type { border-top: 0; padding-top: 0; }
+  .faq p { margin: 5px 0 0; }
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(10px);
+    background: #142c28; border: 1px solid var(--mint); color: var(--text);
+    padding: 9px 18px; border-radius: 999px; font-weight: 600; font-size: 13px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, .5);
+    opacity: 0; pointer-events: none; transition: opacity .22s, transform .22s; z-index: 60;
+  }
+  .toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .clk-wrap { display: grid; grid-template-columns: 186px 1fr; gap: 16px; align-items: start; }
+  .clk-preview {
+    position: relative; width: 180px; height: 180px; border-radius: 50%;
+    border: 2px solid #00783c; background: radial-gradient(circle, #0a1f16 0%, #030b08 100%);
+    overflow: hidden; cursor: crosshair; touch-action: none; user-select: none; margin: 0 auto;
+    box-shadow: inset 0 0 24px rgba(0, 0, 0, .7);
+  }
+  .clk-preview::before {
+    content: ""; position: absolute; inset: 25%; border-radius: 50%;
+    border: 1px dashed rgba(0, 150, 80, .35); pointer-events: none;
+  }
+  .clk-preview::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(rgba(0, 150, 80, .25), rgba(0, 150, 80, .25)) center/1px 100% no-repeat,
+                linear-gradient(rgba(0, 150, 80, .25), rgba(0, 150, 80, .25)) center/100% 1px no-repeat;
+  }
+  .clk-sample {
+    position: absolute; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-weight: 700; line-height: 1.05; white-space: nowrap; transform: translateX(-50%);
+    pointer-events: none; z-index: 2; padding: 1px 3px; border-radius: 3px;
+  }
+  .clk-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .clk-tabs button {
+    border: 1px solid var(--line); background: #071210; color: var(--muted);
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background .15s, color .15s, border-color .15s;
+  }
+  .clk-tabs button.on { background: rgba(95, 255, 210, .16); color: var(--mint); border-color: var(--mint); }
+  .clk-preview.mode-weather::before { border-radius: 50%; inset: 22% 28% 50% 28%; border: 1px dashed rgba(255, 214, 90, .4); }
+  .clk-preview.mode-weather::after {
+    background: linear-gradient(rgba(0, 150, 80, .35), rgba(0, 150, 80, .35)) 50% 66%/58% 1px no-repeat,
+                linear-gradient(rgba(120, 220, 255, .25), rgba(120, 220, 255, .25)) 50% 78%/60% 10px no-repeat;
+  }
+  .clk-preview.mode-board::before { display: none; }
+  .clk-preview.mode-board::after {
+    background: linear-gradient(rgba(255, 214, 90, .32), rgba(255, 214, 90, .32)) 50% 18%/36% 7px no-repeat,
+                repeating-linear-gradient(to bottom, rgba(120, 220, 255, .22) 0 4px, transparent 4px 12px) 50% 52%/66% 48% no-repeat;
+  }
+  .clk-preview.mode-log::before { display: none; }
+  .clk-preview.mode-log::after {
+    background: linear-gradient(rgba(255, 214, 90, .32), rgba(255, 214, 90, .32)) 50% 18%/40% 7px no-repeat,
+                repeating-linear-gradient(to bottom, rgba(230, 230, 230, .20) 0 6px, transparent 6px 18px) 50% 54%/64% 52% no-repeat;
+  }
+  .color-mix { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .color-mix input[type=color] {
+    width: 44px; height: 38px; padding: 2px; border-radius: 8px;
+    border: 1px solid #294641; background: #071210; cursor: pointer; flex: 0 0 44px;
+  }
+  .color-mix input[type=color]:disabled { opacity: .35; cursor: not-allowed; }
+  .color-mix code { font-size: 12px; }
+  @media (max-width: 600px) {
+    .grid, .grid-3, .switches, .clk-wrap { grid-template-columns: 1fr; }
+    .stats.s3, .stats.s4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .full { grid-column: auto; }
+    .hstatus { margin-left: 0; width: 100%; text-align: left; }
+    .hstatus .line1 { justify-content: flex-start; }
+  }
 </style>
+
 <main>
-  <h1>RadarMASH <span id="saved">saved</span></h1>
-  <p id="status">connecting…</p>
+  <header>
+    <div class="logo" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.8">
+        <circle cx="13" cy="13" r="10" stroke-opacity=".45"/>
+        <circle cx="13" cy="13" r="5.5" stroke-opacity=".55"/>
+        <path d="M13 13 L20.2 6.2" stroke-linecap="round"/>
+        <circle cx="13" cy="13" r="1.5" fill="currentColor" stroke="none"/>
+        <circle cx="18" cy="15.5" r="1.4" fill="currentColor" stroke="none"/>
+      </svg>
+    </div>
+    <div>
+      <h1>RadarMASH</h1>
+      <p class="sub"><span id="hdrhost">—</span> · <span id="hdrver">connecting…</span></p>
+    </div>
+    <div class="hstatus">
+      <div class="line1">
+        <select id="uiLang" aria-label="Language" dir="ltr" style="width:auto;min-height:28px;padding:3px 6px;font-size:12px;margin-inline-end:6px"></select>
+        <span class="dot" id="dot"></span><span id="hdrsummary">Connecting…</span>
+      </div>
+      <div style="margin-top:4px"><span class="pill" id="modepill">WAITING</span></div>
+    </div>
+  </header>
 
-  <section>
-    <h2>Screen</h2>
-    <div class="row"><span>Brightness</span><input type="range" min="1" max="100" data-k="brightness"><small data-show="brightness"></small></div>
-    <div class="row"><span>Font</span><select data-k="font" id="font"></select></div>
-    <div class="row"><span>Range</span><select data-k="range_km" data-num>
-      <option value="10">10 km</option><option value="20">20 km</option><option value="40">40 km</option><option value="80">80 km</option><option value="160">160 km</option></select>
-      <button data-post="/api/press">Next aircraft</button><button data-post="/api/hold">Next range</button></div>
-    <div class="row"><span>Sweep speed</span><input type="range" min="2" max="30" data-k="sweep_seconds"><small data-secs="sweep_seconds"></small></div>
-    <div class="row"><span>Sweep glow</span><select data-k="sweep_glow" data-num><option value="100">Full</option><option value="50">Half</option><option value="25">Quarter</option><option value="0">None</option></select><small>shorter is faster</small></div>
-    <div class="row"><span>Clock time zone</span><select data-k="utc_auto" data-bool><option value="true">from your position</option><option value="false">set by hand</option></select>
-      <select data-k="utc_offset_min" data-num id="utcoff"></select></div>
-    <div class="row"><span>Dim at night</span><select data-k="night" data-num><option value="0">never</option><option value="1">from sunset to sunrise</option><option value="2">between set times</option></select>
-      <span id="nighttimes"><input type="time" data-time="night_start_min"> to <input type="time" data-time="night_end_min"></span></div>
-    <div class="row" id="nightrow"><span>Night brightness</span><input type="range" min="1" max="100" data-k="night_brightness"><small data-show="night_brightness"></small></div>
-    <div class="checks" id="toggles"></div>
+  <nav class="tabs" role="tablist">
+    <button type="button" class="on" data-tab="radar" data-i18n="tab_radar">Radar</button>
+    <button type="button" data-tab="screen" data-i18n="tab_screen">Screen</button>
+    <button type="button" data-tab="pages" data-i18n="tab_pages">Pages</button>
+    <button type="button" data-tab="api" data-i18n="tab_api">API</button>
+    <button type="button" data-tab="system" data-i18n="tab_system">System</button>
+    <button type="button" data-tab="help" data-i18n="tab_help">Help</button>
+  </nav>
+
+  <!-- ==================== TAB: RADAR ==================== -->
+  <section class="tab on" id="tab-radar">
+    <div class="card">
+      <h2><span data-i18n="adsb_title">ADS-B Data Source</span> <span class="pill" id="feedbadge">—</span></h2>
+      <div class="grid">
+        <label class="field"><span data-i18n="mode">Mode</span>
+          <select data-k="live" data-bool>
+            <option value="false" data-i18n="mode_demo">Demo traffic</option>
+            <option value="true" data-i18n="mode_live">Live (real aircraft)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="refresh_s">Refresh interval (s, min 1)</span>
+          <input type="number" min="1" max="300" data-k="refresh_s">
+        </label>
+        <label class="field"><span data-i18n="max_ac">Max aircraft (1–64, closest)</span>
+          <input type="number" min="1" max="64" data-k="max_aircraft">
+        </label>
+        <div style="display:flex;align-items:flex-end">
+          <label class="sw" style="width:100%">
+            <span data-i18n="include_ground">Include ground traffic</span>
+            <span class="sw-box"><input type="checkbox" data-k="include_ground"><span class="sw-track"></span></span>
+          </label>
+        </div>
+        <label class="field"><span data-i18n="alt_ref">Altitude reference</span>
+          <select data-k="alt_geom" data-bool>
+            <option value="false" data-i18n="alt_baro">Barometric (1013.25 hPa)</option>
+            <option value="true" data-i18n="alt_geom">Geometric (WGS84)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="alt_min">Min altitude (ft)</span>
+          <input type="number" min="0" max="60000" step="500" data-k="min_alt_ft">
+        </label>
+        <label class="field"><span data-i18n="alt_max">Max altitude (ft)</span>
+          <input type="number" min="1000" max="60000" step="500" data-k="max_alt_ft">
+        </label>
+      </div>
+
+      <div class="stats s3">
+        <div class="stat"><div class="k" data-i18n="st_ac">Aircraft</div><div class="v mint" id="st-ac">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_age">Last data</div><div class="v" id="st-age">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_transport">Transport</div><div class="v" id="st-mode">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_sse_ev">SSE events</div><div class="v" id="st-ev">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_fps">FPS</div><div class="v" id="st-fps">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_err">Feed errors</div><div class="v" id="st-err">—</div></div>
+      </div>
+      <p class="note" id="failhint"></p>
+
+      <hr class="divider">
+      <div class="subhead">
+        <strong data-i18n="providers_title">Providers (single active source)</strong>
+        <button type="button" class="secondary sm" id="provadd" data-i18n="add_provider">+ Add provider</button>
+      </div>
+      <p class="note" style="margin-top:0" data-i18n="providers_hint">Activate a source or edit its URL, protocol (HTTP or SSE) and optional API token. Tokens are stored only on the radar, never in this browser.</p>
+      <div class="item-list" id="provlist"></div>
+
+      <div class="item-form" id="provform" hidden>
+        <div class="grid">
+          <label class="field"><span data-i18n="prov_name_lbl">Source name</span>
+            <input type="text" id="provname" maxlength="40" data-i18n-ph="ph_prov_name" placeholder="e.g. FlyItalyADSB">
+          </label>
+          <label class="field"><span data-i18n="prov_proto_lbl">Protocol</span>
+            <select id="provproto">
+              <option value="http" data-i18n="proto_http_opt">HTTP — Periodic JSON polling</option>
+              <option value="sse" data-i18n="proto_sse_opt">SSE — Real-time stream (local http://)</option>
+              <option value="auto" data-i18n="proto_auto_opt">Auto (detects /stream)</option>
+            </select>
+          </label>
+          <label class="field full"><span data-i18n="prov_url_lbl">URL ({lat}, {lon}, {nm}, optional {key})</span>
+            <input type="text" id="provurl" maxlength="127" spellcheck="false" data-i18n-ph="ph_prov_url" placeholder="https://api.example.com/v2/point/{lat}/{lon}/{nm}">
+          </label>
+          <label class="field"><span data-i18n="auth_lbl">Authentication / Token</span>
+            <select id="provauth">
+              <option value="none" data-i18n="auth_none">No token</option>
+              <option value="x-api-key" data-i18n="auth_xapikey">Header X-Api-Key</option>
+              <option value="bearer" data-i18n="auth_bearer">Header Authorization: Bearer</option>
+              <option value="api-auth" data-i18n="auth_apiauth">Header api-auth (ADSBExchange)</option>
+              <option value="rapidapi" data-i18n="auth_rapidapi">Header X-RapidAPI-Key</option>
+              <option value="query" data-i18n="auth_query">URL parameter ({key})</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="token_opt_lbl">Token / API key (optional)</span>
+            <input type="password" id="provkey" maxlength="96" autocomplete="off" spellcheck="false" data-i18n-ph="ph_token" placeholder="sent directly to radar">
+          </label>
+        </div>
+        <p class="note" id="provmsg"></p>
+        <div class="btn-row">
+          <button type="button" class="primary sm" id="provsave" data-i18n="save_provider">Save provider</button>
+          <button type="button" class="primary sm" id="provsaveuse" data-i18n="save_use">Save &amp; activate</button>
+          <button type="button" class="danger sm" id="provclearkey" hidden data-i18n="remove_token">Remove token</button>
+          <button type="button" class="secondary sm" id="provcancel" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="range_title">Range &amp; Quick Actions</h2>
+      <label class="field">
+        <span class="field-head"><span data-i18n="range_slider_lbl">Radar range (5–400 km)</span><b id="rangelbl">40 km</b></span>
+        <div class="range-mix">
+          <input type="range" min="5" max="400" step="1" id="rangeslider">
+          <input type="number" min="5" max="400" step="1" id="rangenum" data-k="range_km">
+        </div>
+      </label>
+      <div class="presets" id="rangepresets">
+        <button type="button" data-range="10">10 km</button>
+        <button type="button" data-range="20">20 km</button>
+        <button type="button" data-range="40">40 km</button>
+        <button type="button" data-range="80">80 km</button>
+        <button type="button" data-range="160">160 km</button>
+        <button type="button" data-range="250">250 km</button>
+        <button type="button" data-range="400">400 km</button>
+      </div>
+      <p class="note" data-i18n="range_note">Any value from 5 to 400 km is accepted (~216 nm, within the 250 nm limit of most ADS-B networks). Fixed steps 10/20/40/80/160 apply only to the physical button and auto-range.</p>
+      <div class="btn-row">
+        <button type="button" class="secondary" data-post="/api/press" data-i18n="btn_next_ac">Next aircraft</button>
+        <button type="button" class="secondary" data-post="/api/hold" data-i18n="btn_next_range">Next range (button)</button>
+        <button type="button" class="secondary" data-do="page=radar" data-i18n="btn_back_radar">Back to Radar</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="pos_title">Your Location</h2>
+      <div class="grid">
+        <label class="field full"><span data-i18n="city_preset">City shortcut (optional)</span>
+          <select id="citypreset">
+            <option value="" data-i18n="city_select_opt">— Select city —</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="lat_lbl">Latitude (-90 to 90)</span>
+          <input type="number" step="0.00001" placeholder="51.50722" id="lat">
+        </label>
+        <label class="field"><span data-i18n="lon_lbl">Longitude (-180 to 180)</span>
+          <input type="number" step="0.00001" placeholder="-0.12750" id="lon">
+        </label>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="primary" id="sethome" data-i18n="save_pos">Save location &amp; go live</button>
+        <button type="button" class="secondary" id="here" data-i18n="use_browser_loc">Use browser location</button>
+        <button type="button" class="secondary" id="clearhome" data-i18n="clear_pos">Clear location (demo)</button>
+      </div>
+      <div id="pick">
+        <div class="ring"></div>
+        <div class="cross"></div>
+        <div class="zoom"><button type="button" id="zin" data-i18n-aria="zoom_in" aria-label="Zoom in">+</button><button type="button" id="zout" data-i18n-aria="zoom_out" aria-label="Zoom out">&minus;</button><button type="button" id="ztheme" data-i18n-aria="map_toggle_theme" data-i18n-title="map_toggle_theme" aria-label="Toggle map theme" title="Toggle map theme" style="font-size:16px;line-height:1">&#9728;</button></div>
+        <div class="credit">&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></div>
+      </div>
+      <p class="note" data-i18n="pick_hint">Drag the map to place the red crosshair over your radar, then click Save location. The green circle shows the current range.</p>
+      <p class="note" id="homehint"></p>
+    </div>
   </section>
 
-  <section>
-    <h2>Pages</h2>
-    <div class="row"><span>Show now</span><button data-do="page=radar">Radar</button><button data-do="page=weather">Weather</button><button data-do="page=board">Airport board</button><button data-do="page=log">Overhead log</button><small id="pagenow"></small></div>
-    <p class="hint">On the radar itself: press the button twice quickly for the next page, once to come back to the scope. Hold it to change range.</p>
-    <div class="row"><span>Change page every</span><input type="number" min="0" max="3600" data-k="page_cycle_s"><small>seconds (0: only when asked)</small></div>
-    <div class="row"><span>Units</span><select data-k="units" data-num><option value="0">°C, km/h, km</option><option value="1">°C, mph, km</option><option value="2">°C, knots, km</option><option value="3">°F, mph, miles</option></select></div>
-    <div class="row"><span>Board airport</span><input type="text" data-k="board_airport" maxlength="4" spellcheck="false" placeholder="busiest seen" style="flex:0 0 9em"><small>the code routes show, such as LHR</small></div>
-    <div class="row"><span>Overhead means</span><input type="number" min="0.5" max="50" step="0.5" data-k="overhead_km"><small>km or closer</small></div>
-    <div class="row"><span>Notice these types</span><input type="text" data-k="visitor_types" maxlength="95" spellcheck="false"></div>
-    <p class="hint">Aircraft type codes, separated by commas. One of these coming into view gets a notice at the top of the scope; military aircraft always do.</p>
+  <!-- ==================== TAB: SCREEN ==================== -->
+  <section class="tab" id="tab-screen">
+    <div class="card">
+      <h2 data-i18n="screen_title">Display &amp; Time</h2>
+      <div class="grid">
+        <label class="field">
+          <span class="field-head"><span data-i18n="brightness">Screen brightness</span><b data-show="brightness">—</b></span>
+          <input type="range" min="0" max="100" data-k="brightness">
+          <div class="presets" style="margin-top:6px">
+            <button type="button" id="wakebtn" data-i18n="wake_5m">Wake for 5 min</button>
+          </div>
+          <p class="note" data-i18n="bright_note">0% turns off the screen and pauses ADS-B polling while keeping Wi-Fi, NTP, web UI and OTA active.</p>
+        </label>
+        <label class="field"><span data-i18n="font">Font</span>
+          <select data-k="font" id="font"></select>
+        </label>
+        <label class="field"><span data-i18n="start_page">Startup page</span>
+          <select data-k="start_page" data-num>
+            <option value="0" data-i18n="page_radar">Radar</option>
+            <option value="1" data-i18n="page_weather">Weather</option>
+            <option value="2" data-i18n="page_board">Airport Board</option>
+            <option value="3" data-i18n="page_log">Overhead Log</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="time_format">Time format</span>
+          <select data-k="time_12h" data-bool>
+            <option value="false" data-i18n="time_24h">24-hour</option>
+            <option value="true" data-i18n="time_12h">12-hour</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-head"><span data-i18n="sweep_speed">Sweep speed</span><b data-secs="sweep_seconds">—</b></span>
+          <input type="range" min="2" max="30" data-k="sweep_seconds">
+        </label>
+        <label class="field">
+          <span class="field-head"><span data-i18n="sweep_glow">Sweep trail</span><b data-show="sweep_glow">—</b></span>
+          <input type="range" min="0" max="100" step="5" data-k="sweep_glow">
+          <div class="presets">
+            <button type="button" data-glow="0">0%</button>
+            <button type="button" data-glow="25">25%</button>
+            <button type="button" data-glow="50">50%</button>
+            <button type="button" data-glow="100">100%</button>
+          </div>
+          <p class="note" data-i18n="glow_note">A shorter trail draws fewer pixels and increases frame rate.</p>
+        </label>
+        <label class="field"><span data-i18n="tz_mode">Time zone</span>
+          <select data-k="utc_auto" data-bool>
+            <option value="true" data-i18n="tz_auto">Automatic from location</option>
+            <option value="false" data-i18n="tz_manual">Manual UTC offset</option>
+          </select>
+        </label>
+        <label class="field" id="utcoffwrap"><span data-i18n="utc_offset">UTC offset</span>
+          <select data-k="utc_offset_min" data-num id="utcoff"></select>
+        </label>
+        <div class="full" id="dstwrap">
+          <label class="sw">
+            <span data-i18n="dst_plus1">Daylight saving (+1h)</span>
+            <span class="sw-box"><input type="checkbox" data-k="dst_offset"><span class="sw-track"></span></span>
+          </label>
+        </div>
+        <label class="field"><span data-i18n="night_mode">Night mode</span>
+          <select data-k="night" data-num>
+            <option value="0" data-i18n="night_never">Never</option>
+            <option value="1" data-i18n="night_sun">Sunset to sunrise</option>
+            <option value="2" data-i18n="night_fixed">Fixed schedule</option>
+          </select>
+        </label>
+        <label class="field" id="nightrow">
+          <span class="field-head"><span data-i18n="night_bright">Night brightness</span><b data-show="night_brightness">—</b></span>
+          <input type="range" min="1" max="100" data-k="night_brightness">
+        </label>
+        <div class="field full" id="nighttimes">
+          <span data-i18n="night_hours">Night hours</span>
+          <div class="inline">
+            <input type="time" data-time="night_start_min" data-i18n-aria="night_start_lbl" aria-label="Night start">
+            <span style="align-self:center;color:var(--muted)" data-i18n="to_word">to</span>
+            <input type="time" data-time="night_end_min" data-i18n-aria="night_end_lbl" aria-label="Night end">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="ntp_title">Time Synchronization (NTP)</h2>
+      <div class="stats s3">
+        <div class="stat"><div class="k" data-i18n="ntp_status">Status</div><div class="v" id="st-ntp">—</div></div>
+        <div class="stat"><div class="k" data-i18n="ntp_last">Last sync</div><div class="v" id="st-ntpl" style="font-size:12px">—</div></div>
+        <div class="stat"><div class="k" data-i18n="ntp_servers">Active servers</div><div class="v" id="st-ntps" style="font-size:12px">—</div></div>
+      </div>
+      <div class="subhead" style="margin-top:12px">
+        <strong data-i18n="ntp_list_title">NTP Servers</strong>
+        <button type="button" class="secondary sm" id="ntpadd" data-i18n="ntp_add">+ Add NTP server</button>
+      </div>
+      <div class="item-list" id="ntplist"></div>
+      <div class="item-form" id="ntpform" hidden>
+        <div class="grid">
+          <label class="field"><span data-i18n="ntp_name_lbl">Service name</span>
+            <input type="text" id="ntpname" maxlength="40" data-i18n-ph="ph_ntp_name" placeholder="e.g. Local router">
+          </label>
+          <label class="field"><span data-i18n="ntp_prim_lbl">Primary server (hostname or IPv4)</span>
+            <input type="text" id="ntpprim" maxlength="63" spellcheck="false" placeholder="pool.ntp.org">
+          </label>
+          <label class="field full"><span data-i18n="ntp_sec_lbl">Secondary server (optional)</span>
+            <input type="text" id="ntpsec" maxlength="63" spellcheck="false" placeholder="time.cloudflare.com">
+          </label>
+        </div>
+        <p class="note" id="ntpmsg"></p>
+        <div class="btn-row">
+          <button type="button" class="primary sm" id="ntpsave" data-i18n="save">Save</button>
+          <button type="button" class="primary sm" id="ntpsaveuse" data-i18n="save_use">Save &amp; activate</button>
+          <button type="button" class="secondary sm" id="ntpcancel" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="secondary sm" id="ntpsync" data-i18n="ntp_sync_now">Sync now</button>
+        <button type="button" class="secondary sm" id="ntpreset" data-i18n="ntp_reset">Restore default</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="clock_title">On-screen Clock (per page)</h2>
+      <div class="clk-tabs" id="clkpages">
+        <button type="button" class="on" data-clkpage="0" data-i18n="page_radar">Radar</button>
+        <button type="button" data-clkpage="1" data-i18n="page_weather">Weather</button>
+        <button type="button" data-clkpage="2" data-i18n="page_board">Airport Board</button>
+        <button type="button" data-clkpage="3" data-i18n="page_log">Overhead Log</button>
+      </div>
+      <div class="clk-wrap">
+        <div>
+          <div class="clk-preview" id="clkprev" data-i18n-title="clk_drag_title" title="Click or drag to position the clock">
+            <span class="clk-sample" id="clksample">14:35</span>
+          </div>
+          <p class="note" style="text-align:center;margin-top:6px" id="clkhint"></p>
+        </div>
+        <div class="grid">
+          <div class="full">
+            <label class="sw">
+              <span id="clkshowlbl"></span>
+              <span class="sw-box"><input type="checkbox" id="clkshow"><span class="sw-track"></span></span>
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-head"><span data-i18n="clock_size">Size (10–40 px)</span><b id="clksizelbl">16 px</b></span>
+            <input type="range" min="10" max="40" step="1" id="clksize">
+          </label>
+          <label class="field"><span data-i18n="clock_style">Style</span>
+            <select id="clkstyle">
+              <option value="0" data-i18n="clock_bg">With background</option>
+              <option value="1" data-i18n="clock_trans">Transparent</option>
+              <option value="2" data-i18n="clock_outline">Text outline only</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-head"><span data-i18n="clock_pos_x">Position X (0–359)</span><b id="clkxlbl">180</b></span>
+            <input type="range" min="0" max="359" id="clkx">
+          </label>
+          <label class="field">
+            <span class="field-head"><span data-i18n="clock_pos_y">Position Y (0–359)</span><b id="clkylbl">312</b></span>
+            <input type="range" min="0" max="359" id="clky">
+          </label>
+          <label class="field"><span data-i18n="clock_color">Text color</span>
+            <div class="color-mix">
+              <input type="color" id="clkfg" value="#8cffbe">
+              <code id="clkfghex">#8cffbe</code>
+            </div>
+          </label>
+          <label class="field"><span data-i18n="clock_bg_color">Background / outline color</span>
+            <div class="color-mix">
+              <input type="color" id="clkbg" value="#000e08">
+              <code id="clkbghex">#000e08</code>
+            </div>
+          </label>
+          <div class="full btn-row" style="margin-top:2px">
+            <button type="button" class="secondary sm" data-clkpos="180,26" data-i18n="pos_top">Top</button>
+            <button type="button" class="secondary sm" data-clkpos="180,168" data-i18n="pos_center">Center</button>
+            <button type="button" class="secondary sm" data-clkpos="180,312" data-i18n="pos_bottom">Bottom (default)</button>
+            <button type="button" class="secondary sm" id="clkcopyall" data-i18n="copy_all">Copy to all</button>
+            <button type="button" class="secondary sm" id="clkreset" data-i18n="restore_page">Restore page</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="layers_title">Layers &amp; Labels</h2>
+      <div class="grid" style="margin-bottom:12px">
+        <label class="field">
+          <span class="field-head"><span data-i18n="hud_opacity">HUD opacity</span><b data-show="hud_opacity">—</b></span>
+          <input type="range" min="0" max="100" data-k="hud_opacity">
+        </label>
+        <label class="field"><span data-i18n="label_limit">Label limit</span>
+          <select data-k="label_limit" data-num>
+            <option value="0" data-i18n="label_opt_all">All</option>
+            <option value="1" data-i18n="label_opt_sel">Selected only</option>
+            <option value="3">3</option>
+            <option value="5">5</option>
+            <option value="8">8</option>
+            <option value="16">16</option>
+            <option value="32">32</option>
+          </select>
+        </label>
+      </div>
+      <div class="switches" id="toggles"></div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="cards_title">Aircraft Cards (anti-clutter)</h2>
+      <div class="grid">
+        <label class="field">
+          <span class="field-head"><span data-i18n="card_opacity">Card opacity</span><b data-show="card_opacity">—</b></span>
+          <input type="range" min="30" max="100" data-k="card_opacity">
+        </label>
+        <label class="field"><span data-i18n="card_seconds">Show for (s)</span>
+          <input type="number" min="5" max="30" data-k="card_seconds">
+        </label>
+        <label class="field"><span data-i18n="card_pause">Pause between (s)</span>
+          <input type="number" min="10" max="300" data-k="card_pause_s">
+        </label>
+      </div>
+      <p class="note" style="margin:10px 0 6px"><strong data-i18n="card_fields">Card fields (max 6)</strong> — <span data-i18n="card_fields_note">capped at 6 items in 2 compact rows so the radar stays readable.</span></p>
+      <div class="switches" id="cardfieldsbox"></div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="alerts_title">Alerts &amp; Watchlist</h2>
+      <div class="switches" id="alertmaskbox"></div>
+      <div class="grid" style="margin-top:12px">
+        <label class="field full"><span data-i18n="watchlist">Watchlist (callsign / hex, comma-separated)</span>
+          <input type="text" data-k="watchlist" maxlength="159" spellcheck="false" placeholder="BAW123,4CA123">
+        </label>
+        <label class="field"><span data-i18n="alert_seconds">Alert duration (s)</span>
+          <input type="number" min="5" max="60" data-k="alert_seconds">
+        </label>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="secondary sm" data-post="/api/alert-preview?kind=emergency" data-i18n="preview_7700">Test 7700</button>
+        <button type="button" class="secondary sm" data-post="/api/alert-preview?kind=jumbo" data-i18n="preview_jumbo">Preview Jumbo</button>
+        <button type="button" class="secondary sm" data-post="/api/alert-preview?kind=heli" data-i18n="preview_heli">Preview Helicopter</button>
+        <button type="button" class="secondary sm" data-post="/api/alert-preview?kind=watch" data-i18n="preview_watch">Preview Watchlist</button>
+      </div>
+    </div>
   </section>
 
-  <section>
-    <h2>Aircraft</h2>
-    <div class="row"><span>Show</span><select data-k="live" data-bool><option value="false">Demo traffic</option><option value="true">Live aircraft</option></select></div>
-    <div class="row"><span>Your position</span><input type="number" step="0.0001" placeholder="latitude" id="lat"><input type="number" step="0.0001" placeholder="longitude" id="lon">
-      <button class="go" id="sethome">Set</button><button id="here">Use this browser's location</button></div>
-    <div id="pick"><div class="ring"></div><div class="cross"></div>
-      <div class="zoom"><button type="button" id="zin">+</button><button type="button" id="zout">&minus;</button></div>
-      <div class="credit">&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></div></div>
-    <p class="hint">Drag the map so the cross sits on the radar's position, then press Set. The circle is the area the radar shows at its current range.</p>
-    <p class="hint" id="homehint"></p>
-    <div class="row"><span>Data from</span><select data-k="feed_url">
-      <option value="https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{nm}">adsb.fi</option>
-      <option value="https://api.adsb.lol/v2/point/{lat}/{lon}/{nm}">adsb.lol</option></select></div>
-    <div class="row"><span>Refresh every</span><input type="number" min="2" max="300" data-k="refresh_s"><small>seconds</small></div>
-    <div class="row"><span>Show at most</span><input type="number" min="1" max="64" data-k="max_aircraft"><small>aircraft, nearest first</small></div>
-    <div class="row"><span>Airline logos</span><input type="text" data-k="logo_url" spellcheck="false" placeholder="none"></div>
-    <p class="hint">RadarMASH comes with no logos: they are the airlines' trademarks. To show them, give the address of a collection with {icao} where the airline's three-letter code goes, for example https://example.org/logos/{icao}.png. Clear the box to turn them off.</p>
-    <div class="row"><span>On the ground</span><label><input type="checkbox" data-k="include_ground"> include aircraft on the ground</label></div>
+  <!-- ==================== TAB: PAGES ==================== -->
+  <section class="tab" id="tab-pages">
+    <div class="card">
+      <h2 data-i18n="pages_title">Pages &amp; Units</h2>
+      <div class="btn-row" style="margin-top:0;margin-bottom:14px">
+        <button type="button" class="secondary" data-do="page=radar" data-i18n="page_radar">Radar</button>
+        <button type="button" class="secondary" data-do="page=weather" data-i18n="page_weather">Weather</button>
+        <button type="button" class="secondary" data-do="page=board" data-i18n="page_board">Airport Board</button>
+        <button type="button" class="secondary" data-do="page=log" data-i18n="page_log">Overhead Log</button>
+        <span class="note" id="pagenow" style="margin:0 0 0 auto"></span>
+      </div>
+      <div class="grid-3" style="margin-bottom:14px">
+        <label class="field"><span data-i18n="screen_lang">On-screen language</span>
+          <select data-k="lang">
+            <option value="pt-BR">Português (BR)</option>
+            <option value="en">English</option>
+            <option value="es">Español</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="temp_unit">Temperature</span>
+          <select data-k="temp_unit" data-num>
+            <option value="0">Celsius (°C)</option>
+            <option value="1">Fahrenheit (°F)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="wind_unit">Wind speed</span>
+          <select data-k="wind_unit" data-num>
+            <option value="0">km/h</option>
+            <option value="1">mph</option>
+            <option value="2" data-i18n="unit_kt">knots (kt)</option>
+            <option value="3">m/s</option>
+            <option value="4" data-i18n="wind_same">Same as aircraft</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="dist_unit">Distance</span>
+          <select data-k="dist_unit" data-num>
+            <option value="0" data-i18n="unit_km">Kilometers (km)</option>
+            <option value="1" data-i18n="unit_mi">Miles (mi)</option>
+            <option value="2" data-i18n="unit_nm">Nautical miles (nm)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="precip_unit">Precipitation</span>
+          <select data-k="precip_unit" data-num>
+            <option value="0" data-i18n="unit_mm">Millimeters (mm)</option>
+            <option value="1" data-i18n="unit_in">Inches (in)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="alt_unit">Altitude unit</span>
+          <select data-k="alt_unit" data-num>
+            <option value="0" data-i18n="unit_ft">Feet (ft)</option>
+            <option value="1" data-i18n="unit_m">Meters (m)</option>
+            <option value="2" data-i18n="unit_fl">Flight level (FL)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="speed_unit">Aircraft speed</span>
+          <select data-k="speed_unit" data-num>
+            <option value="0" data-i18n="unit_kt">Knots (kt)</option>
+            <option value="1">km/h</option>
+            <option value="2">mph</option>
+          </select>
+        </label>
+      </div>
+      <p class="note" style="margin:-6px 0 14px" data-i18n="units_note">Each unit can be combined independently across all pages. On-screen ASCII fonts support pt-BR, en and es; this web UI supports 19 languages.</p>
+      <div class="grid">
+        <label class="field"><span data-i18n="page_cycle_lbl">Legacy page cycle (s, 0 = manual)</span>
+          <input type="number" min="0" max="3600" data-k="page_cycle_s">
+        </label>
+        <label class="field"><span data-i18n="overhead_km_lbl">Overhead radius (km)</span>
+          <input type="number" min="0.5" max="50" step="0.5" data-k="overhead_km">
+        </label>
+        <label class="field full"><span data-i18n="board_ap_lbl">Board airport IATA (e.g. LHR, GRU)</span>
+          <input type="text" data-k="board_airport" maxlength="4" spellcheck="false" data-i18n-ph="ph_board_ap" placeholder="leave empty for busiest seen">
+        </label>
+        <label class="field full"><span data-i18n="visitor_types_lbl">Visitor ICAO type codes (comma-separated)</span>
+          <input type="text" data-k="visitor_types" maxlength="95" spellcheck="false">
+          <p class="note" data-i18n="visitor_note">Military aircraft always trigger notices when enabled. Helicopters follow the corresponding toggle on the Screen tab.</p>
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span data-i18n="rot_title">Automatic Page Rotation</span> <span class="pill" id="rotpill">—</span></h2>
+      <label class="sw" style="margin-bottom:10px">
+        <span data-i18n="rot_enable">Enable per-page rotation</span>
+        <span class="sw-box"><input type="checkbox" data-k="page_rot_enabled"><span class="sw-track"></span></span>
+      </label>
+      <div class="grid" id="rotgrid"></div>
+      <p class="note" data-i18n="rot_idle_hint">Physical buttons keep normal order. Rotation resumes after 1 min idle or when returning to Radar.</p>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="logo_title">Airline Logos</h2>
+      <div class="grid" style="margin-bottom:12px">
+        <label class="field"><span data-i18n="logo_bg_style">Logo background</span>
+          <select data-k="logo_bg_style" data-num id="logobgstyle">
+            <option value="0" data-i18n="logo_bg_solid">Solid color</option>
+            <option value="1" data-i18n="logo_bg_trans">Transparent</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="logo_bg_color">Background color</span>
+          <div class="color-mix">
+            <input type="color" id="logobgcolor" data-k="logo_bg_color" value="#f0f4f2">
+            <code id="logobghex">#f0f4f2</code>
+          </div>
+        </label>
+        <div class="full presets">
+          <button type="button" data-logobg="0,#f0f4f2" data-i18n="logo_bg_light">Light</button>
+          <button type="button" data-logobg="0,#ffffff" data-i18n="logo_bg_white">White</button>
+          <button type="button" data-logobg="0,#0b1a14" data-i18n="logo_bg_dark">Dark</button>
+          <button type="button" data-logobg="0,#000000" data-i18n="logo_bg_black">Black</button>
+          <button type="button" data-logobg="1,#f0f4f2" data-i18n="logo_bg_trans">Transparent</button>
+        </div>
+      </div>
+      <hr class="divider">
+      <div class="subhead">
+        <strong data-i18n="logo_list_title">Logo Providers</strong>
+        <button type="button" class="secondary sm" id="logoadd" data-i18n="logo_add">+ Add logo provider</button>
+      </div>
+      <div class="item-list" id="logolist"></div>
+      <div class="item-form" id="logoform" hidden>
+        <div class="grid">
+          <label class="field"><span data-i18n="name_lbl">Name</span>
+            <input type="text" id="logoname" maxlength="40" data-i18n-ph="ph_logo_name" placeholder="e.g. Custom logo CDN">
+          </label>
+          <label class="field full"><span data-i18n="logo_url_lbl">URL ({icao} 3-letter airline code)</span>
+            <input type="text" id="logourlinput" maxlength="127" spellcheck="false" placeholder="https://raw.githubusercontent.com/sexym0nk3y/airline-logos/main/logos/{icao}.png">
+          </label>
+        </div>
+        <p class="note" id="logomsg"></p>
+        <div class="btn-row">
+          <button type="button" class="primary sm" id="logosave" data-i18n="save">Save</button>
+          <button type="button" class="primary sm" id="logosaveuse" data-i18n="save_use">Save &amp; activate</button>
+          <button type="button" class="secondary sm" id="logocancel" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="secondary sm" id="logodisable" data-i18n="logo_disable">Disable</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="wx_provider_title">Weather Provider</h2>
+      <div class="subhead">
+        <strong data-i18n="wx_list_title">Weather Sources</strong>
+        <button type="button" class="secondary sm" id="wxadd" data-i18n="wx_add">+ Add weather provider</button>
+      </div>
+      <p class="note" style="margin-top:0" data-i18n="wx_hint">Open-Meteo (free, no key) and RainViewer rain tiles are built in. You can also add OpenWeatherMap or any compatible API with a key.</p>
+      <div class="item-list" id="wxlist"></div>
+      <div class="item-form" id="wxform" hidden>
+        <div class="grid">
+          <label class="field"><span data-i18n="wx_name_lbl">Provider name</span>
+            <input type="text" id="wxname" maxlength="40" data-i18n-ph="ph_wx_name" placeholder="e.g. Open-Meteo self-hosted">
+          </label>
+          <label class="field"><span data-i18n="wx_fmt_lbl">Response format</span>
+            <select id="wxfmt">
+              <option value="open-meteo">Open-Meteo (JSON)</option>
+              <option value="openweather">OpenWeatherMap (current)</option>
+            </select>
+          </label>
+          <label class="field full"><span data-i18n="wx_url_lbl">URL ({lat}, {lon}, optional {key})</span>
+            <input type="text" id="wxurl" maxlength="415" spellcheck="false" placeholder="https://api.open-meteo.com/v1/forecast?...">
+          </label>
+          <label class="field"><span data-i18n="auth_lbl">Authentication / Token</span>
+            <select id="wxauth">
+              <option value="none" data-i18n="auth_none">No token</option>
+              <option value="query" data-i18n="auth_query">URL parameter ({key})</option>
+              <option value="x-api-key" data-i18n="auth_xapikey">Header X-Api-Key</option>
+              <option value="bearer" data-i18n="auth_bearer">Header Authorization: Bearer</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="token_opt_lbl">Token / API key (optional)</span>
+            <input type="password" id="wxkey" maxlength="96" autocomplete="off" spellcheck="false" data-i18n-ph="ph_token" placeholder="sent directly to radar">
+          </label>
+        </div>
+        <p class="note" id="wxmsg"></p>
+        <div class="btn-row">
+          <button type="button" class="primary sm" id="wxsave" data-i18n="save">Save</button>
+          <button type="button" class="primary sm" id="wxsaveuse" data-i18n="save_use">Save &amp; activate</button>
+          <button type="button" class="danger sm" id="wxclearkey" hidden data-i18n="remove_token">Remove token</button>
+          <button type="button" class="secondary sm" id="wxcancel" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+
+      <hr class="divider">
+      <div class="grid">
+        <div class="full">
+          <label class="sw">
+            <span data-i18n="wx_follow_home">Use radar location</span>
+            <span class="sw-box"><input type="checkbox" data-k="wx_follow_home"><span class="sw-track"></span></span>
+          </label>
+        </div>
+        <label class="field" id="wxlatwrap"><span data-i18n="wx_lat_lbl">Weather latitude</span>
+          <input type="number" step="0.0001" data-k="wx_lat">
+        </label>
+        <label class="field" id="wxlonwrap"><span data-i18n="wx_lon_lbl">Weather longitude</span>
+          <input type="number" step="0.0001" data-k="wx_lon">
+        </label>
+        <div>
+          <label class="sw">
+            <span data-i18n="rain_layer">RainViewer rain overlay</span>
+            <span class="sw-box"><input type="checkbox" data-k="rain_layer"><span class="sw-track"></span></span>
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-head"><span data-i18n="rain_opacity">Rain opacity</span><b data-show="rain_opacity">—</b></span>
+          <input type="range" min="10" max="100" data-k="rain_opacity">
+        </label>
+      </div>
+
+      <hr class="divider">
+      <strong data-i18n="wx_fields_title">Weather card items</strong>
+      <div class="switches" id="wxmaskbox" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="map_title">Background Map</h2>
+      <div class="grid">
+        <label class="field"><span data-i18n="map_style">Color style</span>
+          <select data-k="map_style" data-num>
+            <option value="0" data-i18n="map_style_orig">Original from source</option>
+            <option value="1" data-i18n="map_style_dark">Dark</option>
+            <option value="2" data-i18n="map_style_green">Radar green</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="map_schedule">Map schedule</span>
+          <select data-k="map_schedule" data-num>
+            <option value="0" data-i18n="map_sched_manual">Manual (use style above)</option>
+            <option value="1" data-i18n="map_sched_time">Automatic by local time</option>
+            <option value="2" data-i18n="map_sched_sun">Automatic (sunset / sunrise)</option>
+          </select>
+        </label>
+        <div class="field full" id="maptimes">
+          <span data-i18n="map_hours_lbl">Light / dark schedule</span>
+          <div class="inline">
+            <input type="time" data-time="map_bright_min" data-i18n-aria="map_light_aria" aria-label="Light map">
+            <span style="align-self:center;color:var(--muted)" data-i18n="map_light_dark_sep">light · dark</span>
+            <input type="time" data-time="map_dark_min" data-i18n-aria="map_dark_aria" aria-label="Dark map">
+          </div>
+        </div>
+        <label class="field"><span data-i18n="map_zoom">Manual zoom (0 = auto)</span>
+          <input type="number" min="0" max="17" data-k="map_zoom_manual">
+        </label>
+        <label class="field"><span data-i18n="map_detail">Tile detail</span>
+          <select data-k="map_detail" data-num>
+            <option value="0" data-i18n="map_detail_norm">Normal</option>
+            <option value="1" data-i18n="map_detail_sharp">Sharper (smaller labels, slower)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-head"><span data-i18n="map_bright">Map brightness</span><b data-show="map_brightness">—</b></span>
+          <input type="range" min="0" max="100" data-k="map_brightness">
+        </label>
+        <label class="field">
+          <span class="field-head"><span data-i18n="map_credit_op">Credit opacity</span><b data-show="credit_opacity">—</b></span>
+          <input type="range" min="0" max="100" data-k="credit_opacity">
+        </label>
+        <label class="field full"><span data-i18n="map_credit_lbl">Attribution credit text (max 27 chars)</span>
+          <div class="inline">
+            <input type="text" data-k="map_credit" id="mapcreditinline" maxlength="27" placeholder="(c) OpenStreetMap">
+            <button type="button" class="secondary sm" id="mapcreditrestore" data-i18n="map_credit_restore">Restore credit</button>
+          </div>
+          <p class="note" id="mapcreditwarn" hidden style="color:var(--warn)" data-i18n="map_credit_missing_warn">Credit text is empty, so no attribution is shown on screen. Click Restore credit or enter text above.</p>
+        </label>
+      </div>
+
+      <hr class="divider">
+      <div class="subhead">
+        <strong data-i18n="map_list_title">Saved Maps (PNG 256×256 tiles)</strong>
+        <button type="button" class="secondary sm" id="mapadd" data-i18n="map_add">+ Add map</button>
+      </div>
+      <p class="note" style="margin-top:0" data-i18n="maps_hint">Includes key-based providers (Stadia, Geoapify, MapTiler) and free no-key sources (OpenStreetMap, CARTO). API tokens are stored only on the radar. Vector .pbf tile servers are not supported.</p>
+      <div class="item-list" id="maplist"></div>
+
+      <div class="item-form" id="mapform" hidden>
+        <div class="grid">
+          <label class="field"><span data-i18n="map_name_lbl">Map name</span>
+            <input type="text" id="mapname" maxlength="40" data-i18n-ph="ph_map_name" placeholder="e.g. Stadia Dark">
+          </label>
+          <label class="field"><span data-i18n="map_credit_lbl">Attribution credit text (max 27 chars)</span>
+            <input type="text" id="mapcredit" maxlength="27" placeholder="(c) OpenStreetMap">
+          </label>
+          <label class="field full"><span data-i18n="map_url_lbl">PNG tile URL ({z}, {x}, {y}, optional {key})</span>
+            <input type="text" id="mapurl" maxlength="127" spellcheck="false" placeholder="https://tile.openstreetmap.org/{z}/{x}/{y}.png">
+          </label>
+          <label class="field full"><span data-i18n="map_key_lbl">Token / API key (optional — replaces {key} on radar)</span>
+            <input type="password" id="mapkey" maxlength="96" autocomplete="off" spellcheck="false" data-i18n-ph="ph_map_token" placeholder="leave blank to keep saved token">
+          </label>
+        </div>
+        <p class="note" id="mapmsg"></p>
+        <div class="btn-row">
+          <button type="button" class="primary sm" id="mapsave" data-i18n="save_map">Save map</button>
+          <button type="button" class="primary sm" id="mapsaveuse" data-i18n="save_use">Save &amp; activate</button>
+          <button type="button" class="danger sm" id="mapclearkey" hidden data-i18n="remove_token">Remove token</button>
+          <button type="button" class="secondary sm" id="mapcancel" data-i18n="cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
   </section>
 
-  <section>
-    <h2>Map</h2>
-    <div class="row"><span>Style</span><select data-k="map_style" data-num><option value="0">As the source draws it</option><option value="1">Dark</option><option value="2">Green</option></select></div>
-    <div class="row"><span>Brightness</span><input type="range" min="0" max="100" data-k="map_brightness"><small data-show="map_brightness"></small></div>
-    <div class="row"><span>Detail</span><select data-k="map_detail" data-num><option value="0">Normal</option><option value="1">Sharper (smaller place names, slower to load)</option></select></div>
-    <div class="row"><span>Source</span><input type="text" data-k="map_url" spellcheck="false"></div>
-    <div class="row"><span>Credit shown</span><input type="text" data-k="map_credit" maxlength="27"></div>
-    <p class="hint">The source is a tile address with {z}, {x} and {y} in it. The default, OpenStreetMap, needs no key; its credit must stay visible.</p>
+  <!-- ==================== TAB: API ==================== -->
+  <section class="tab" id="tab-api">
+    <div class="card">
+      <h2><span data-i18n="api_tester_title">Authentication &amp; Tester</span> <code>/api/do</code></h2>
+      <p class="note" style="margin-top:0"><span data-i18n="api_base_lbl">Base URL</span>: <code class="url" id="apibase">—</code> · <span data-i18n="api_key_lbl">Key</span>: <b id="apiauthstate">—</b></p>
+      <p class="note" data-i18n="api_auth_note">When a control key is set on the System tab, send it as header X-Key or URL query parameter ?key=.</p>
+      <div class="grid" style="margin-top:12px">
+        <label class="field"><span data-i18n="api_param_lbl">Parameter</span>
+          <select id="apiparam">
+            <option value="page">page (radar | weather | board | log | next)</option>
+            <option value="range">range (5–400 | next)</option>
+            <option value="brightness">brightness (0–100)</option>
+            <option value="temp_unit">temp_unit (0=°C | 1=°F)</option>
+            <option value="wind_unit">wind_unit (0=km/h | 1=mph | 2=kt | 3=m/s)</option>
+            <option value="dist_unit">dist_unit (0=km | 1=mi | 2=nm)</option>
+            <option value="press">press (short | double | long)</option>
+            <option value="alert">alert (look | home | test)</option>
+            <option value="select">select (callsign)</option>
+            <option value="refresh_s">refresh_s (1–300)</option>
+            <option value="clock_size">clock_size (10–40 px)</option>
+            <option value="clock_x">clock_x (0–359)</option>
+            <option value="clock_y">clock_y (0–359)</option>
+            <option value="clock_style">clock_style (0=bg | 1=none | 2=outline)</option>
+            <option value="lang">lang (pt-BR | en | es)</option>
+            <option value="card_avoid_clock">card_avoid_clock (on | off | toggle)</option>
+            <option value="sweep">sweep (on | off | toggle)</option>
+            <option value="map">map (on | off | toggle)</option>
+            <option value="labels">labels (on | off | toggle)</option>
+            <option value="alerts">alerts (on | off | toggle)</option>
+            <option value="clock">clock (on | off | toggle)</option>
+            <option value="metric">metric (on | off | toggle)</option>
+          </select>
+        </label>
+        <label class="field"><span data-i18n="api_val_lbl">Value</span>
+          <input type="text" id="apival" value="weather" spellcheck="false">
+        </label>
+      </div>
+      <pre class="codeblock" id="apicurl">—</pre>
+      <div class="btn-row">
+        <button type="button" class="primary" id="apitest" data-i18n="api_test_btn">Test now</button>
+        <button type="button" class="secondary" id="apicopyurl" data-i18n="copy_url">Copy URL</button>
+        <button type="button" class="secondary" id="apicopycurl" data-i18n="copy_curl">Copy curl</button>
+      </div>
+      <pre class="codeblock" id="apiout" hidden></pre>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="api_endpoints_title">RadarMASH Endpoints</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th data-i18n="th_method">Method</th><th data-i18n="th_route">Route</th><th data-i18n="th_auth">Key</th><th data-i18n="th_desc">Description</th></tr></thead>
+          <tbody>
+            <tr><td class="m get">GET</td><td><code>/api/status</code></td><td class="auth" data-i18n="auth_open">Open</td><td data-i18n="ep_status">Full telemetry: aircraft, feed_proto, feed_mode, feed_auth, *_key_set, stream_active, feed_events, FPS, heap, PSRAM, Wi-Fi and OTA slots (alias /status).</td></tr>
+            <tr><td class="m get">GET</td><td><code>/api/settings</code></td><td class="auth">X-Key</td><td data-i18n="ep_settings_get">Active configuration JSON (tokens and control key are never exposed — only *_key_set).</td></tr>
+            <tr><td class="m">POST</td><td><code>/api/settings</code></td><td class="auth">X-Key</td><td data-i18n="ep_settings_post">Partially update any setting (e.g. range_km, feed_proto, feed_auth, feed_key).</td></tr>
+            <tr><td class="m get">GET/POST</td><td><code>/api/do</code></td><td class="auth">X-Key</td><td data-i18n="ep_do">Run one or more commands by URL (Stream Deck, Home Assistant, Node-RED, curl).</td></tr>
+            <tr><td class="m get">GET</td><td><code>/api/i18n</code></td><td class="auth" data-i18n="auth_open">Open</td><td data-i18n="ep_i18n">Return translation dictionary (?lang=en|pt-BR|es|…).</td></tr>
+            <tr><td class="m get">GET</td><td><code>/api/fonts</code></td><td class="auth" data-i18n="auth_open">Open</td><td data-i18n="ep_fonts">List the 5 built-in fonts.</td></tr>
+            <tr><td class="m">POST</td><td><code>/api/press</code> / <code>/api/double</code> / <code>/api/hold</code></td><td class="auth">X-Key</td><td data-i18n="ep_press">Simulate short click, double click (next page) or long hold (next range step).</td></tr>
+            <tr><td class="m">POST</td><td><code>/api/ntp/sync</code> / <code>/api/wake</code> / <code>/api/show-qr</code></td><td class="auth">X-Key</td><td data-i18n="ep_utils">Force NTP sync, wake display for 5 min, or display setup QR code on screen.</td></tr>
+            <tr><td class="m">POST</td><td><code>/api/alert-test</code> / <code>/api/alert-preview</code></td><td class="auth">X-Key</td><td data-i18n="ep_alerts">Preview TEST7700, jumbo, helicopter or watchlist alerts on screen.</td></tr>
+            <tr><td class="m get">GET</td><td><code>/perf</code> / <code>/bench</code></td><td class="auth">Open / X-Key</td><td data-i18n="ep_perf">Frame timing summary (/perf) or deterministic render benchmark (/bench).</td></tr>
+            <tr><td class="m get">GET</td><td><code>/psramtest</code> / <code>/tlstest</code> / <code>/panel</code></td><td class="auth">X-Key</td><td data-i18n="ep_diag">Diagnostics for PSRAM, TLS certificate verification and display controller reset.</td></tr>
+            <tr><td class="m">GET/POST</td><td><code>/api/wifi/*</code></td><td class="auth">X-Key*</td><td data-i18n="ep_wifi">Wi-Fi status, scan, saved, join, remove, forget and setup hotspot (*open on setup AP).</td></tr>
+            <tr><td class="m">POST</td><td><code>/api/keep</code> / <code>/api/trial-again</code> / <code>/stock</code></td><td class="auth">X-Key</td><td data-i18n="ep_ota_ctl">Confirm trial firmware, re-arm trial mode, or switch boot partition to the other slot.</td></tr>
+            <tr><td class="m">POST</td><td><code>/api/ota/check</code> / <code>/api/reboot</code> / <code>/api/factory-reset</code></td><td class="auth">X-Key</td><td data-i18n="ep_sys">Check GitHub releases, save &amp; reboot, or erase all settings and saved Wi-Fi networks.</td></tr>
+            <tr><td class="m">POST</td><td><code>/ota</code> / <code>/ota/dry</code></td><td class="auth">X-Key</td><td data-i18n="ep_ota">Upload raw .bin firmware (application/octet-stream). /ota/dry validates without flashing.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="api_examples_title">Parameters &amp; Examples</h2>
+      <p class="note" style="margin-top:0" data-i18n="api_params_note">Actions: page, press, range, alert, select · Numeric: brightness, range_km, refresh_s, max_aircraft, map_style, map_brightness, map_detail, sweep_seconds, sweep_glow, night, night_brightness, temp_unit, wind_unit, dist_unit, precip_unit, alt_unit, speed_unit, page_cycle_s, overhead_km · Text: font, board_airport, lang · Switches: any layer name in /api/settings with on, off or toggle.</p>
+      <h3>Home Assistant (<code>configuration.yaml</code>)</h3>
+      <pre class="codeblock" id="haysnip">—</pre>
+      <div class="btn-row"><button type="button" class="secondary sm" id="copyha" data-i18n="copy_yaml">Copy YAML</button></div>
+      <h3 data-i18n="api_feed_examples_title">Example ADS-B URL templates</h3>
+      <pre class="codeblock">adsb.fi:   https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{nm}
+adsb.lol:  https://api.adsb.lol/v2/point/{lat}/{lon}/{nm}
+SSE LAN:   http://&lt;host&gt;:&lt;port&gt;/v2/stream/{lat}/{lon}/{nm}</pre>
+    </div>
   </section>
 
-  <section>
-    <h2>Control from elsewhere</h2>
-    <div class="row"><span>Control key</span><input type="text" id="keynew" maxlength="24" spellcheck="false" autocomplete="off" placeholder="letters, digits, - _ ." style="flex:0 1 14em"><button id="keyset">Set</button><button id="keyclear">Remove</button><small id="keystate"></small></div>
-    <p class="hint">Optional. With a key set, changing anything needs it: this page asks for it once, and other things on your network add <code>&amp;key=…</code> to their requests. It is a simple lock for a home network, sent unencrypted like everything else here. Forgotten it? Press the radar's button five times quickly to remove it.</p>
-    <p class="hint">Control from elsewhere (a Stream Deck key, a home-automation rule): open an address such as <code id="doex"></code>. More than one thing can go in one address. Names: <code>page</code> (radar, weather, board, log, next), <code>press</code> (short, double, long), <code>range</code> (a number, or next), <code>brightness</code>, <code>alert</code> (look, home, test), <code>select</code> (a callsign), and any switch on this page by its name with on, off or toggle (for example <code>map=toggle</code>). The switch names are in <a href="/api/settings">/api/settings</a>.</p>
+  <!-- ==================== TAB: SYSTEM ==================== -->
+  <section class="tab" id="tab-system">
+    <div class="card">
+      <h2 data-i18n="wifi_title">Wi-Fi &amp; Control Key</h2>
+      <div class="grid">
+        <div class="full" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div><div class="note" style="margin:0" data-i18n="wifi_current_lbl">Current Wi-Fi</div><div id="net" style="font-weight:600;margin-top:2px">—</div></div>
+          <a href="/wifi"><button type="button" class="secondary" data-i18n="wifi_manage">Manage Wi-Fi</button></a>
+        </div>
+        <label class="field full"><span data-i18n="api_key_help">Optional control key (4–24 chars: letters, digits, - _ .)</span>
+          <div class="inline">
+            <input type="text" id="keynew" maxlength="24" spellcheck="false" autocomplete="off" data-i18n-ph="ph_key_new" placeholder="leave blank for open LAN access">
+            <button type="button" class="secondary" id="keyset" data-i18n="set_btn">Set</button>
+            <button type="button" class="danger" id="keyclear" data-i18n="remove_btn">Remove</button>
+          </div>
+          <p class="note" id="keystate"></p>
+        </label>
+      </div>
+    </div>
+
+    <div class="card" id="device" hidden>
+      <h2 data-i18n="fw_title">Firmware &amp; Updates</h2>
+      <div class="alert-box" id="keeprow" hidden>
+        <span data-i18n="trial_banner">This firmware is in trial mode: rebooting or losing power rolls back to the previous slot until confirmed.</span>
+        <div class="btn-row"><button type="button" class="primary" id="keep" data-i18n="ota_keep">Keep this firmware</button></div>
+      </div>
+      <div class="grid">
+        <div class="stat"><div class="k" data-i18n="ver_label">Version</div><div class="v" id="fw">—</div></div>
+        <div class="stat"><div class="k" data-i18n="slots_label">OTA slots</div><div class="v" id="parts" style="font-size:13px">—</div></div>
+        <label class="field full"><span data-i18n="hostname">mDNS hostname</span>
+          <input type="text" data-k="hostname" maxlength="31" spellcheck="false" placeholder="radarmash">
+          <p class="note" data-i18n="hostname_note">Accessible as http://&lt;hostname&gt;.local/ after rebooting.</p>
+        </label>
+        <div class="full">
+          <label class="sw">
+            <span data-i18n="verify_certs">Verify TLS certificates</span>
+            <span class="sw-box"><input type="checkbox" data-k="verify_certs"><span class="sw-track"></span></span>
+          </label>
+          <p class="note" data-i18n="verify_certs_note">Disable only for local HTTPS servers with self-signed certificates. Plain http:// LAN sources always work.</p>
+        </div>
+        <div class="full">
+          <label class="sw">
+            <span data-i18n="ota_auto">Check for updates automatically (off by default)</span>
+            <span class="sw-box"><input type="checkbox" data-k="ota_auto_check"><span class="sw-track"></span></span>
+          </label>
+          <div class="btn-row" style="margin-top:6px">
+            <button type="button" class="secondary sm" id="otacheck" data-i18n="ota_check_now">Check now</button>
+            <span class="note" id="otastat" style="margin:0;align-self:center"></span>
+          </div>
+          <p class="note" data-i18n="ota_auto_note">Even when enabled, this only checks GitHub releases — it never downloads or installs firmware automatically.</p>
+        </div>
+        <label class="field full"><span data-i18n="ota_file_lbl">Firmware upload (.bin for radar21en)</span>
+          <div class="inline">
+            <input type="file" id="fwfile" accept=".bin" style="border:1px dashed var(--line);padding:8px;border-radius:9px;background:#071210;color:var(--muted)">
+            <button type="button" class="primary" id="fwgo" data-i18n="ota_upload">Upload OTA</button>
+          </div>
+          <p class="note" id="fwmsg"></p>
+        </label>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="secondary" data-post="/api/show-qr" data-i18n="show_qr">Show QR code on screen</button>
+        <button type="button" class="danger" id="rebootbtn" data-i18n="reboot">Restart radar</button>
+        <button type="button" class="danger" id="factoryreset" data-i18n="factory_reset">Factory reset</button>
+        <button type="button" class="secondary" id="alerttestbtn" data-i18n="preview_7700">Test 7700</button>
+      </div>
+      <p class="note" id="bootnote"></p>
+    </div>
+
+    <div class="card" id="simnote" hidden>
+      <h2 data-i18n="sim_title">Desktop Simulator</h2>
+      <p class="note" style="margin-top:0" data-i18n="sim_note">You are viewing the simulator. Wi-Fi, partitions and OTA controls are only active on physical Radar 360 hardware.</p>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="telemetry_title">Live Telemetry</h2>
+      <div class="stats s4">
+        <div class="stat"><div class="k" data-i18n="st_heap">Free heap</div><div class="v" id="st-heap">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_hmin">Min heap</div><div class="v" id="st-hmin">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_psram">Free PSRAM</div><div class="v" id="st-psram">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_rssi">Wi-Fi signal</div><div class="v" id="st-rssi">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_up">Uptime</div><div class="v" id="st-up">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_tls">TLS links</div><div class="v" id="st-tls">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_maperr">Tile errors</div><div class="v" id="st-maperr">—</div></div>
+        <div class="stat"><div class="k" data-i18n="st_routes">Route lookups</div><div class="v" id="st-look">—</div></div>
+      </div>
+    </div>
   </section>
 
-  <section id="device" hidden>
-    <h2>Device</h2>
-    <div class="row"><span>Firmware</span><span id="fw"></span></div>
-    <div class="row"><span>Wi-Fi</span><span id="net"></span><a href="/wifi">Change Wi-Fi</a></div>
-    <div class="row" id="keeprow" hidden><span>On trial</span><button id="keep">Keep this firmware</button></div>
-    <div class="row"><span>Security</span><label><input type="checkbox" data-k="verify_certs"> check the certificates of secure sources</label></div>
-    <p class="hint">Leave this on. Turn it off only if you point the radar at your own server with a home-made certificate.</p>
-    <div class="row"><span>Update</span><input type="file" id="fwfile" accept=".bin"><button id="fwgo">Upload firmware</button></div>
-    <p class="hint" id="fwmsg"></p>
-    <div class="row"><span>Restart</span><button data-post="/api/reboot" data-confirm="Restart the radar?">Restart</button></div>
-    <p class="hint" id="bootnote"></p>
+  <!-- ==================== TAB: HELP ==================== -->
+  <section class="tab" id="tab-help">
+    <div class="card">
+      <h2 data-i18n="help_start_title">Getting Started</h2>
+      <ol class="help-list">
+        <li data-i18n="help_start_1">On the Radar tab, pick your city or drag the map to your location, then save &amp; go live.</li>
+        <li data-i18n="help_start_2">Under Providers, activate a public source or add a custom HTTP/SSE endpoint and optional API token.</li>
+        <li data-i18n="help_start_3">Under Pages, configure independent units, page rotation, weather provider, airline logos and background map credit.</li>
+        <li data-i18n="help_start_4">After flashing firmware, test for a few minutes and confirm under System → Keep this firmware.</li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="help_btn_title">Physical Button Actions</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th data-i18n="help_btn_th1">Action</th><th data-i18n="help_btn_th2">Behavior</th></tr></thead>
+          <tbody>
+            <tr><td data-i18n="help_btn_a1">1 short click</td><td data-i18n="help_btn_d1">Next aircraft, return to Radar from another page, or dismiss an active alert.</td></tr>
+            <tr><td data-i18n="help_btn_a2">2 quick clicks</td><td data-i18n="help_btn_d2">Next page (Radar → Weather → Airport Board → Overhead Log).</td></tr>
+            <tr><td data-i18n="help_btn_a3">Hold ~0.7 s</td><td data-i18n="help_btn_d3">Step through quick range presets (10 → 20 → 40 → 80 → 160 km).</td></tr>
+            <tr><td data-i18n="help_btn_a4">5 quick clicks</td><td data-i18n="help_btn_d4">Remove the control key if forgotten.</td></tr>
+            <tr><td data-i18n="help_btn_a5">Hold &gt; 8 s</td><td data-i18n="help_btn_d5">Reboot into the other firmware slot (emergency recovery).</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="help_faq_title">Configuration Guide &amp; FAQ</h2>
+      <div class="faq">
+        <strong data-i18n="help_q_proto">HTTP, SSE and Auto — what is the difference?</strong>
+        <p data-i18n="help_a_proto">HTTP polls a JSON endpoint every refresh_s seconds (minimum 1 s). SSE keeps a persistent stream open on any local http:// URL for real-time updates without extra libraries. Auto selects SSE when a local http:// URL contains /stream, otherwise HTTP. Dropped SSE connections fall back to HTTP automatically.</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_tokens">How are API tokens handled?</strong>
+        <p data-i18n="help_a_tokens">Tokens for ADS-B providers (X-Api-Key, Bearer, api-auth, RapidAPI, {key}), maps (Stadia, Geoapify, MapTiler) and weather providers are sent directly to the radar and never saved in the browser or returned by /api/settings (only *_key_set is exposed).</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_range">What range and altitude filters are supported?</strong>
+        <p data-i18n="help_a_range">Range accepts any value from 5 to 400 km (~216 nm). You can also pick barometric or geometric altitude reference, min/max altitude in ft, ground traffic visibility and max aircraft (1–64).</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_clocks">How do the 4 independent clocks and anti-overlap cards work?</strong>
+        <p data-i18n="help_a_clocks">Radar, Weather, Airport Board and Overhead Log each have their own clock toggle, size slider (10–40 px), X/Y drag coordinates, style (solid, transparent, or translucent outline) and colors. When Card avoids clock is enabled, aircraft tags and pop-up cards stay clear of the clock area.</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_display">How do brightness 0%, night mode, time format and NTP work?</strong>
+        <p data-i18n="help_a_display">Setting brightness to 0% turns off the backlight and pauses ADS-B polling while keeping Wi-Fi, NTP, web UI and OTA active; Wake for 5 min temporarily lights it. Night mode dims automatically at sunset/sunrise or fixed hours. Supports 12h/24h, automatic or manual UTC + DST (+1h), and configurable NTP servers (default pool.ntp.org).</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_pages">How do units, logos, weather and page rotation work?</strong>
+        <p data-i18n="help_a_pages">Temperature, wind, distance, precipitation, altitude and aircraft speed are all independent. Airline logos support solid or transparent backgrounds and custom {icao} URLs. Weather supports Open-Meteo (default, no key), OpenWeatherMap, RainViewer rain overlay and customizable card fields. Per-page rotation sets seconds for each screen (0 skips it); pressing the physical button pauses rotation for 1 min or until returning to Radar.</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_maps">Why is my map attribution credit missing or blank?</strong>
+        <p data-i18n="help_a_maps">Maps require PNG 256×256 tile URLs ({z}/{x}/{y}). Credit text is drawn inside the lower circle with a dark translucent backing strip controlled by Credit opacity. If the Attribution credit text field is empty, nothing is drawn — click Restore credit on the Pages tab to refill it. Vector .pbf tile servers are not supported.</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_lang">Why does the web UI have 19 languages while the radar screen has 3?</strong>
+        <p data-i18n="help_a_lang">The web dashboard supports 19 languages including right-to-left (Arabic, Hebrew). On-device bitmap fonts cover compact ASCII characters, so the radar screen itself supports pt-BR, en and es.</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_wifi">What happens after a power outage if Wi-Fi is still offline?</strong>
+        <p data-i18n="help_a_wifi">On boot, the radar tries saved Wi-Fi for 25 s. If unavailable, it opens the RadarMASH-XXXX setup hotspot and keeps retrying saved networks every 30 s indefinitely while no phone is connected. Once your Wi-Fi returns, it reconnects automatically and closes the hotspot 45 s later — no reboot or reconfiguration required. (Note: unconfirmed trial firmware rolls back after 30 min offline.)</p>
+      </div>
+      <div class="faq">
+        <strong data-i18n="help_q_ota">What does trial mode mean after an OTA update?</strong>
+        <p data-i18n="help_a_ota">Automatic update checks are off by default and never auto-install. Newly flashed firmware runs in trial mode: rebooting, losing power, or leaving it unused for 30 minutes reverts to the previous slot until you click Keep this firmware. Factory reset erases all settings and saved Wi-Fi networks.</p>
+      </div>
+    </div>
   </section>
 </main>
+
+<div class="toast" id="toast">Saved</div>
+
 <script>
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
-const NAMES = {sweep:'Sweep', rings:'Range rings', labels:'Callsigns', altitude:'Altitude', trails:'Trails', fade:'Fade after sweep',
-  shapes:'Aircraft shapes', auto_cycle:'Cycle through aircraft', tag:'Tag box', tag_route:'Tag: route', tag_type:'Tag: type', type_names:'Type in words (A380-800 for A388)',
-  tag_level:'Tag: level', tag_speed:'Tag: speed', metric:'Heights in metres, speeds in km/h', card:'Large card', map:'Map', declutter:'Avoid overlapping labels', logos:'Airline logos', clock:'Clock', alerts:'Emergency alerts (7700, anywhere)', visitors:'Unusual visitor notice', visitor_heli:'Notice helicopters too',
-  auto_range:'Range follows nearest aircraft', page_weather:'Weather page', page_board:'Airport board page', page_log:'Overhead log page'};
-let cfg = {};
 
-// Every request carries the control key, if this browser has been given one. A refusal asks for it (once per request).
+const DEFAULT_PROVIDERS = [
+  {id: 'builtin-fi', nameKey: 'prov_adsbfi', name: 'adsb.fi (public)', url: 'https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{nm}', proto: 'http', auth: 'none', builtin: true},
+  {id: 'builtin-lol', nameKey: 'prov_adsblol', name: 'adsb.lol (public)', url: 'https://api.adsb.lol/v2/point/{lat}/{lon}/{nm}', proto: 'http', auth: 'none', builtin: true},
+  {id: 'builtin-fia', nameKey: 'prov_flyitaly', name: 'FlyItalyADSB (API key)', url: 'https://api.flyitalyadsb.com/v2/point/{lat}/{lon}/{nm}', proto: 'http', auth: 'x-api-key', builtin: true},
+  {id: 'builtin-adsbx', nameKey: 'prov_adsbx', name: 'ADSBExchange (RapidAPI)', url: 'https://adsbexchange-com1.p.rapidapi.com/v2/lat/{lat}/lon/{lon}/dist/{nm}/', proto: 'http', auth: 'rapidapi', builtin: true}
+];
+const DEFAULT_MAPS = [
+  {id: 'map-osm', name: 'OpenStreetMap', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', credit: '(c) OpenStreetMap', builtin: true},
+  {id: 'map-carto-light', nameKey: 'map_carto_light', name: 'CARTO Positron (Light)', url: 'https://a.basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png', credit: '(c) CARTO, OSM', builtin: true},
+  {id: 'map-carto-dark', name: 'CARTO Dark Matter', url: 'https://a.basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}.png', credit: '(c) CARTO, OSM', builtin: true},
+  {id: 'map-stadia', name: 'Stadia Maps (Alidade Dark)', url: 'https://tiles.stadiamaps.com/tiles/alidade_smooth_dark/{z}/{x}/{y}.png?api_key={key}', credit: '(c) Stadia Maps', builtin: true},
+  {id: 'map-geoapify', name: 'Geoapify (Dark Matter)', url: 'https://maps.geoapify.com/v1/tile/dark-matter/{z}/{x}/{y}.png?apiKey={key}', credit: '(c) Geoapify, OSM', builtin: true},
+  {id: 'map-maptiler', name: 'MapTiler (Basic 256)', url: 'https://api.maptiler.com/maps/basic-v2/256/{z}/{x}/{y}.png?key={key}', credit: '(c) MapTiler, OSM', builtin: true}
+];
+const OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&timezone=auto&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,visibility,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&forecast_days=3';
+const DEFAULT_WX = [
+  {id: 'wx-om', nameKey: 'wx_om_default', name: 'Open-Meteo (default, no key)', url: OPEN_METEO_URL, format: 'open-meteo', auth: 'none', builtin: true},
+  {id: 'wx-owm', nameKey: 'wx_owm_default', name: 'OpenWeatherMap (API key required)', url: 'https://api.openweathermap.org/data/2.5/weather?lat={lat}&lon={lon}&units=metric&appid={key}', format: 'openweather', auth: 'query', builtin: true}
+];
+const DEFAULT_NTP = [
+  {id: 'ntp-pool', nameKey: 'ntp_pool_default', name: 'pool.ntp.org (default)', primary: 'pool.ntp.org', secondary: 'time.cloudflare.com', builtin: true},
+  {id: 'ntp-cf', name: 'Cloudflare', primary: 'time.cloudflare.com', secondary: 'pool.ntp.org', builtin: true},
+  {id: 'ntp-google', name: 'Google Public NTP', primary: 'time1.google.com', secondary: 'time2.google.com', builtin: true}
+];
+const DEFAULT_LOGOS = [
+  {id: 'logo-orig', nameKey: 'builtin_orig_logos', name: 'GitHub sexym0nk3y (original)', url: 'https://raw.githubusercontent.com/sexym0nk3y/airline-logos/main/logos/{icao}.png', builtin: true}
+];
+const t = (k, fb) => (uiDict && uiDict[k]) || fb;
+const CITIES = [
+  ['-23.55050,-46.63330','São Paulo'],['-22.90680,-43.17290','Rio de Janeiro'],['-15.79750,-47.89190','Brasília'],
+  ['-19.91670,-43.93450','Belo Horizonte'],['-25.42840,-49.27330','Curitiba'],
+  ['51.50740,-0.12780','London'],['48.85660,2.35220','Paris'],['52.52000,13.40500','Berlin'],
+  ['52.36760,4.90410','Amsterdam'],['40.41680,-3.70380','Madrid'],['41.90280,12.49640','Rome'],
+  ['50.11090,8.68210','Frankfurt'],['47.37690,8.54170','Zurich'],['48.20820,16.37380','Vienna'],
+  ['59.32930,18.06860','Stockholm'],['40.71280,-74.00600','New York'],['34.05220,-118.24370','Los Angeles'],
+  ['37.77490,-122.41940','San Francisco'],['41.87810,-87.62980','Chicago'],['47.60620,-122.33210','Seattle'],
+  ['38.90720,-77.03690','Washington, DC'],['42.36010,-71.05890','Boston'],['43.65320,-79.38320','Toronto'],
+  ['49.28270,-123.12070','Vancouver'],['19.43260,-99.13320','Mexico City'],['35.67620,139.65030','Tokyo'],
+  ['37.56650,126.97800','Seoul'],['1.35210,103.81980','Singapore'],['25.20480,55.27080','Dubai'],
+  ['19.07600,72.87770','Mumbai'],['22.31930,114.16940','Hong Kong'],['-33.86880,151.20930','Sydney']
+];
+const CARD_FIELD_DEFS = [['1','cf_callsign','Callsign'],['2','cf_reg','Registration'],['3','cf_type','Type'],['4','cf_alt','Altitude'],['5','cf_speed','Speed'],['6','cf_squawk','Squawk'],['7','cf_track','Heading'],['8','cf_dist','Distance'],['9','cf_hex','ICAO Hex']];
+const ALERT_MASK_DEFS = [[1,'am_jumbo','Jumbo (A380/B747)'],[2,'am_heli','Helicopters'],[4,'am_mil','Military & rare'],[8,'am_emerg','Emergencies (7700/7600/7500)'],[16,'am_heavy','Other heavy (widebody)'],[32,'am_mile','Flight milestones'],[64,'am_arr','All arrivals']];
+const WX_MASK_DEFS = [[1,'wm_icon','Icon'],[2,'wm_temp','Temperature'],[4,'wm_feel','Feels like'],[8,'wm_precip','Precipitation'],[16,'wm_hum','Humidity'],[32,'wm_cloud','Cloud cover'],[64,'wm_wind','Wind'],[128,'wm_gust','Gusts'],[256,'wm_press','Pressure'],[512,'wm_vis','Visibility'],[1024,'wm_sun','Sunrise / sunset'],[2048,'wm_fcst','3-day forecast']];
+const UI_LANGS = [['en','English'],['pt-BR','Português (Brasil)'],['es','Español'],['de','Deutsch'],['fr','Français'],['pl','Polski'],['ja','日本語'],['nl','Nederlands'],['ko','한국어'],['it','Italiano'],['hu','Magyar'],['he','עברית'],['cs','Čeština'],['sv','Svenska'],['uk','Українська'],['ar','العربية'],['th','ไทย'],['ru','Русский'],['tr','Türkçe']];
+let uiDict = {};
+function pickInitialLang() {
+  try { const s = localStorage.getItem('radarmash-ui-lang'); if (s && UI_LANGS.some(x => x[0] === s)) return s; } catch (e) {}
+  for (const tag of (navigator.languages || [navigator.language || 'en'])) {
+    const lo = String(tag).toLowerCase().replace('_', '-');
+    const exact = UI_LANGS.find(x => x[0].toLowerCase() === lo);
+    if (exact) return exact[0];
+    const base = lo.split('-')[0];
+    const hit = UI_LANGS.find(x => x[0].toLowerCase().split('-')[0] === base);
+    if (hit) return hit[0];
+  }
+  return 'en';
+}
+async function applyUiLang(code, skipRefresh) {
+  try {
+    const r = await fetch('/api/i18n?lang=' + encodeURIComponent(code), {cache: 'no-cache'});
+    if (r.ok) uiDict = await r.json();
+  } catch (e) {}
+  document.documentElement.lang = code;
+  document.documentElement.dir = uiDict._rtl === '1' ? 'rtl' : 'ltr';
+  for (const el of $$('[data-i18n]')) {
+    const v = uiDict[el.dataset.i18n];
+    if (v) el.textContent = v;
+  }
+  for (const el of $$('[data-i18n-ph]')) {
+    const v = uiDict[el.dataset.i18nPh];
+    if (v) el.placeholder = v;
+  }
+  for (const el of $$('[data-i18n-title]')) {
+    const v = uiDict[el.dataset.i18nTitle];
+    if (v) el.title = v;
+  }
+  for (const el of $$('[data-i18n-aria]')) {
+    const v = uiDict[el.dataset.i18nAria];
+    if (v) el.setAttribute('aria-label', v);
+  }
+  try { localStorage.setItem('radarmash-ui-lang', code); } catch (e) {}
+  if (!skipRefresh && Object.keys(cfg).length) { fill(); status(); }
+}
+const NAMES = {
+  sweep:['sw_sweep','Sweep line'], rings:['sw_rings','Range rings'], labels:['sw_labels','Callsigns'],
+  altitude:['sw_altitude','Altitude'], trails:['sw_trails','Trails'], fade:['sw_fade','Fade after sweep'],
+  shapes:['sw_shapes','Aircraft silhouettes'], show_vectors:['show_vectors','Heading vectors'],
+  auto_cycle:['sw_auto_cycle','Cycle aircraft'], tag:['sw_tag','Label box'], tag_route:['sw_tag_route','Label: route'],
+  tag_type:['sw_tag_type','Label: type'], type_names:['sw_type_names','Full aircraft name'],
+  tag_level:['sw_tag_level','Label: flight level'], tag_speed:['sw_tag_speed','Label: speed'],
+  metric:['sw_metric','Metric aircraft units'], card:['sw_card','Detail card'], compact_card:['compact_card','Compact card'],
+  card_auto:['card_auto','Auto-show card'], card_avoid_clock:['sw_card_avoid_clock','Card avoids clock'],
+  map:['sw_map','Background map'], declutter:['sw_declutter','Declutter labels'], logos:['sw_logos','Airline logos'],
+  alerts:['sw_alerts','Emergency alerts (7700)'], visitors:['sw_visitors','Unusual visitor notice'],
+  visitor_heli:['sw_visitor_heli','Notify helicopters'], auto_range:['sw_auto_range','Range follows nearest'],
+  page_weather:['sw_page_weather','Weather page'], page_board:['sw_page_board','Airport board page'], page_log:['sw_page_log','Overhead log page']
+};
+const PROTO_LABELS = {auto: 'AUTO', http: 'HTTP', sse: 'SSE'};
+const AUTH_LABELS = {'none':'', 'x-api-key':'X-Api-Key', 'bearer':'Bearer', 'api-auth':'api-auth', 'rapidapi':'RapidAPI', 'query':'URL {key}'};
+let cfg = {};
+let editingProvId = null, editingMapId = null, editingWxId = null, editingNtpId = null;
+let clkPage = 0;
+const CLK_KEYS = ['page_radar', 'page_weather', 'page_board', 'page_log'];
+const CLK_DEF_NAMES = ['Radar', 'Weather', 'Airport Board', 'Overhead Log'];
+const CLK_MODES = ['', 'mode-weather', 'mode-board', 'mode-log'];
+const CLK_DEF = () => ({enabled: true, size: 16, x: 180, y: 312, style: 0, color: '#8cffbe', bg_color: '#000e08'});
+function clkName(i) { return t(CLK_KEYS[i], CLK_DEF_NAMES[i]); }
+function ensureClocks() {
+  if (!Array.isArray(cfg.clocks) || cfg.clocks.length !== 4) {
+    const base = {
+      enabled: cfg.clock !== false,
+      size: Number(cfg.clock_size) || 16,
+      x: cfg.clock_x !== undefined ? Number(cfg.clock_x) : 180,
+      y: cfg.clock_y !== undefined ? Number(cfg.clock_y) : 312,
+      style: Number(cfg.clock_style) || 0,
+      color: cfg.clock_color || '#8cffbe',
+      bg_color: cfg.clock_bg_color || '#000e08'
+    };
+    cfg.clocks = [0, 1, 2, 3].map(() => ({...base}));
+  }
+  return cfg.clocks;
+}
+function loadClockInputs() {
+  const ck = ensureClocks()[clkPage] || CLK_DEF();
+  $('#clkshow').checked = ck.enabled !== false;
+  $('#clksize').value = String(Math.max(10, Math.min(40, Number(ck.size) || 16)));
+  $('#clkstyle').value = String(Number(ck.style) || 0);
+  $('#clkx').value = String(Math.max(0, Math.min(359, Number(ck.x) ?? 180)));
+  $('#clky').value = String(Math.max(0, Math.min(359, Number(ck.y) ?? 312)));
+  $('#clkfg').value = ck.color || '#8cffbe';
+  $('#clkbg').value = ck.bg_color || '#000e08';
+  $('#clkshowlbl').textContent = t('clock_show_page', 'Show clock on {page}').replace('{page}', clkName(clkPage));
+  $('#clkhint').textContent = t('clock_drag_hint', '{page} — click or drag (360×360).').replace('{page}', clkName(clkPage));
+  $('#clkprev').className = 'clk-preview' + (CLK_MODES[clkPage] ? ' ' + CLK_MODES[clkPage] : '');
+  for (const b of $$('#clkpages button')) b.classList.toggle('on', Number(b.dataset.clkpage) === clkPage);
+  renderClockPreview();
+}
+function readClockForm() {
+  return {
+    enabled: $('#clkshow').checked,
+    size: Math.max(10, Math.min(40, Math.round(Number($('#clksize').value) || 16))),
+    style: Number($('#clkstyle').value) || 0,
+    x: Math.max(0, Math.min(359, Math.round(Number($('#clkx').value) || 180))),
+    y: Math.max(0, Math.min(359, Math.round(Number($('#clky').value) || 312))),
+    color: $('#clkfg').value || '#8cffbe',
+    bg_color: $('#clkbg').value || '#000e08'
+  };
+}
+function commitClockPage(obj) {
+  const arr = ensureClocks().map(c => ({...c}));
+  arr[clkPage] = obj;
+  send({clocks: arr});
+}
+function loadList(storageKey) {
+  try {
+    const arr = JSON.parse(localStorage.getItem(storageKey) || '[]');
+    return Array.isArray(arr) ? arr.filter(x => x && x.id && x.name && x.url) : [];
+  } catch (e) { return []; }
+}
+function saveList(storageKey, arr) {
+  try { localStorage.setItem(storageKey, JSON.stringify(arr)); } catch (e) {}
+}
+function validateUrl(u) {
+  return !!u && u.length < 128 && !u.includes(' ') && (u.startsWith('http://') || u.startsWith('https://'));
+}
+function validateSecret(s) {
+  return s.length < 97 && /^[\x21-\x7E]*$/.test(s);
+}
+function needsToken(item) {
+  return (item.auth && item.auth !== 'none') || (item.url && item.url.includes('{key}'));
+}
+function mkPill(text, cls = '') {
+  const s = document.createElement('span');
+  s.className = 'pill' + (cls ? ' ' + cls : '');
+  s.textContent = text;
+  return s;
+}
+function itemLabel(item) { return item.nameKey ? t(item.nameKey, item.name) : item.name; }
+
+// ---------- ADS-B Providers ----------
+function renderProviders() {
+  const list = $('#provlist');
+  list.textContent = '';
+  const curUrl = cfg.feed_url || '', curProto = cfg.feed_proto || 'auto', curAuth = cfg.feed_auth || 'none';
+  const items = [...DEFAULT_PROVIDERS, ...loadList('radarmash-providers')];
+  let matched = false;
+  const mkRow = (p, isActive, isUnknown) => {
+    const row = document.createElement('div');
+    row.className = 'list-item' + (isActive ? ' active' : '');
+    const meta = document.createElement('div'); meta.className = 'item-meta';
+    const nameRow = document.createElement('div'); nameRow.className = 'item-name';
+    const title = document.createElement('span'); title.textContent = itemLabel(p);
+    nameRow.append(title, mkPill(PROTO_LABELS[p.proto] || 'AUTO', p.proto === 'sse' ? 'sse' : p.proto === 'http' ? 'poll' : 'auto'));
+    if (needsToken(p)) nameRow.append(mkPill(AUTH_LABELS[p.auth] || t('badge_token_req', 'TOKEN'), 'key'));
+    if (isActive && cfg.feed_key_set) nameRow.append(mkPill(t('badge_token_saved', 'Token saved'), 'sse'));
+    if (isActive) nameRow.append(mkPill(t('badge_active', 'Active'), 'sse'));
+    const sub = document.createElement('div'); sub.className = 'item-sub'; sub.textContent = p.url;
+    meta.append(nameRow, sub);
+    const actions = document.createElement('div'); actions.className = 'item-actions';
+    if (isUnknown) {
+      const saveBtn = document.createElement('button'); saveBtn.type = 'button'; saveBtn.className = 'primary sm'; saveBtn.textContent = t('save_named', 'Save with name');
+      saveBtn.onclick = () => openProvForm({id: null, name: '', url: p.url, proto: p.proto, auth: p.auth});
+      actions.append(saveBtn);
+    } else if (!isActive) {
+      const useBtn = document.createElement('button'); useBtn.type = 'button'; useBtn.className = 'primary sm'; useBtn.textContent = t('activate', 'Activate');
+      useBtn.onclick = () => {
+        if (needsToken(p) && !cfg.feed_key_set) { openProvForm(p, t('msg_prov_needs_token', 'This provider requires a token. Enter your API key to save and activate.')); return; }
+        send({feed_url: p.url, feed_proto: p.proto, feed_auth: p.auth || 'none'});
+      };
+      actions.append(useBtn);
+    }
+    if (!isUnknown) {
+      const edBtn = document.createElement('button'); edBtn.type = 'button'; edBtn.className = 'secondary sm'; edBtn.textContent = t('edit', 'Edit');
+      edBtn.onclick = () => openProvForm(p);
+      actions.append(edBtn);
+    }
+    if (!p.builtin && !isUnknown) {
+      const delBtn = document.createElement('button'); delBtn.type = 'button'; delBtn.className = 'danger sm'; delBtn.textContent = t('remove_btn', 'Remove');
+      delBtn.onclick = () => {
+        if (!confirm(t('confirm_remove_item', 'Remove "{name}" from list?').replace('{name}', itemLabel(p)))) return;
+        saveList('radarmash-providers', loadList('radarmash-providers').filter(x => x.id !== p.id));
+        renderProviders();
+      };
+      actions.append(delBtn);
+    }
+    row.append(meta, actions);
+    return row;
+  };
+  for (const p of items) {
+    const active = curUrl === p.url && (curProto === p.proto || (curProto === 'auto' && p.proto === (p.url.includes('/stream') ? 'sse' : 'http')));
+    if (active) matched = true;
+    list.append(mkRow(p, active, false));
+  }
+  if (curUrl && !matched) {
+    list.prepend(mkRow({id: null, name: t('active_unlisted_feed', 'Active source on radar (unlisted)'), url: curUrl, proto: curProto, auth: curAuth, builtin: false}, true, true));
+  }
+}
+function openProvForm(p = null, msg = '') {
+  editingProvId = p && !p.builtin && p.id ? p.id : null;
+  $('#provname').value = p ? (itemLabel(p) || '') : '';
+  $('#provurl').value = p ? (p.url || '') : '';
+  $('#provproto').value = p ? (p.proto || 'http') : 'http';
+  $('#provauth').value = p ? (p.auth || 'none') : 'none';
+  $('#provkey').value = '';
+  const isEditingBuiltin = !!(p && p.builtin);
+  $('#provname').disabled = isEditingBuiltin;
+  $('#provclearkey').hidden = !cfg.feed_key_set;
+  $('#provsave').hidden = isEditingBuiltin;
+  $('#provmsg').textContent = msg || (cfg.feed_key_set ? t('msg_token_kept', 'A token is saved on the radar (leave blank to keep it).') : '');
+  $('#provform').hidden = false;
+  (isEditingBuiltin ? $('#provkey') : $('#provname')).focus();
+}
+function submitProv(activate) {
+  const name = $('#provname').value.trim(), url = $('#provurl').value.trim(), proto = $('#provproto').value, auth = $('#provauth').value, token = $('#provkey').value;
+  if (!name) { $('#provmsg').textContent = t('err_name_req', 'Enter a name.'); return; }
+  if (!validateUrl(url)) { $('#provmsg').textContent = t('err_url_127', 'Invalid URL: use http(s)://, no spaces, max 127 chars.'); return; }
+  if (!validateSecret(token)) { $('#provmsg').textContent = t('err_token_fmt', 'Invalid token: no spaces or line breaks (max 96 chars).'); return; }
+  if (!$('#provname').disabled) {
+    const arr = loadList('radarmash-providers');
+    if (editingProvId) { const i = arr.findIndex(x => x.id === editingProvId); if (i >= 0) arr[i] = {...arr[i], name, url, proto, auth}; }
+    else arr.push({id: 'usr-' + Date.now(), name, url, proto, auth, builtin: false});
+    saveList('radarmash-providers', arr);
+  }
+  if (activate) { const patch = {feed_url: url, feed_proto: proto, feed_auth: auth}; if (token) patch.feed_key = token; send(patch); }
+  else if (token) send({feed_key: token});
+  else toast(t('saved_toast', 'Saved'));
+  $('#provkey').value = ''; $('#provform').hidden = true; editingProvId = null; renderProviders();
+}
+
+// ---------- Background Maps ----------
+function allMaps() { return [...DEFAULT_MAPS, ...loadList('radarmash-maps')]; }
+function renderMaps() {
+  const list = $('#maplist'); list.textContent = '';
+  const curUrl = cfg.map_url || '', items = allMaps();
+  let matched = false;
+  const mkRow = (m, isActive, isUnknown) => {
+    const row = document.createElement('div');
+    row.className = 'list-item' + (isActive ? ' active' : '');
+    const meta = document.createElement('div'); meta.className = 'item-meta';
+    const nameRow = document.createElement('div'); nameRow.className = 'item-name';
+    const title = document.createElement('span'); title.textContent = itemLabel(m);
+    nameRow.append(title);
+    if (needsToken(m)) nameRow.append(mkPill(t('badge_token_req', 'TOKEN'), 'key'));
+    if (isActive && cfg.map_key_set) nameRow.append(mkPill(t('badge_token_saved', 'Token saved'), 'sse'));
+    if (isActive) nameRow.append(mkPill(t('badge_active', 'Active'), 'sse'));
+    const sub = document.createElement('div'); sub.className = 'item-sub';
+    sub.textContent = m.url + (m.credit ? '  ·  ' + m.credit : '');
+    meta.append(nameRow, sub);
+    const actions = document.createElement('div'); actions.className = 'item-actions';
+    if (isUnknown) {
+      const saveBtn = document.createElement('button'); saveBtn.type = 'button'; saveBtn.className = 'primary sm'; saveBtn.textContent = t('save_named', 'Save with name');
+      saveBtn.onclick = () => openMapForm({id: null, name: '', url: m.url, credit: m.credit});
+      actions.append(saveBtn);
+    } else if (!isActive) {
+      const useBtn = document.createElement('button'); useBtn.type = 'button'; useBtn.className = 'primary sm'; useBtn.textContent = t('activate', 'Activate');
+      useBtn.onclick = () => {
+        if (needsToken(m) && !cfg.map_key_set) { openMapForm(m, t('msg_map_needs_token', 'This map requires a token. Paste your API key to save and activate.')); return; }
+        send({map_url: m.url, map_credit: m.credit || ''});
+      };
+      actions.append(useBtn);
+    }
+    if (!isUnknown) {
+      const edBtn = document.createElement('button'); edBtn.type = 'button'; edBtn.className = 'secondary sm'; edBtn.textContent = t('edit', 'Edit');
+      edBtn.onclick = () => openMapForm(m);
+      actions.append(edBtn);
+    }
+    if (!m.builtin && !isUnknown) {
+      const delBtn = document.createElement('button'); delBtn.type = 'button'; delBtn.className = 'danger sm'; delBtn.textContent = t('remove_btn', 'Remove');
+      delBtn.onclick = () => {
+        if (!confirm(t('confirm_remove_item', 'Remove "{name}" from list?').replace('{name}', itemLabel(m)))) return;
+        saveList('radarmash-maps', loadList('radarmash-maps').filter(x => x.id !== m.id));
+        renderMaps();
+      };
+      actions.append(delBtn);
+    }
+    row.append(meta, actions);
+    return row;
+  };
+  for (const m of items) { const active = curUrl === m.url; if (active) matched = true; list.append(mkRow(m, active, false)); }
+  if (curUrl && !matched) {
+    list.prepend(mkRow({id: null, name: t('active_unlisted_map', 'Active map on radar (unlisted)'), url: curUrl, credit: cfg.map_credit || '', builtin: false}, true, true));
+  }
+}
+function openMapForm(m = null, msg = '') {
+  editingMapId = m && !m.builtin && m.id ? m.id : null;
+  $('#mapname').value = m ? (itemLabel(m) || '') : '';
+  $('#mapcredit').value = m ? (m.credit || '') : '';
+  $('#mapurl').value = m ? (m.url || '') : '';
+  $('#mapkey').value = '';
+  const isEditingBuiltin = !!(m && m.builtin);
+  $('#mapname').disabled = isEditingBuiltin;
+  $('#mapsave').hidden = isEditingBuiltin;
+  $('#mapclearkey').hidden = !cfg.map_key_set;
+  $('#mapmsg').textContent = msg || (cfg.map_key_set ? t('msg_token_kept', 'A token is saved on the radar (leave blank to keep it).') : '');
+  $('#mapform').hidden = false;
+  (isEditingBuiltin ? $('#mapkey') : $('#mapname')).focus();
+}
+function submitMap(activate) {
+  const name = $('#mapname').value.trim(), credit = $('#mapcredit').value.trim().slice(0, 27), url = $('#mapurl').value.trim(), token = $('#mapkey').value;
+  if (!name) { $('#mapmsg').textContent = t('err_name_req', 'Enter a name.'); return; }
+  if (!validateUrl(url) || !url.includes('{z}') || !url.includes('{x}') || !url.includes('{y}')) { $('#mapmsg').textContent = t('err_map_url', 'Invalid URL: http(s):// with {z}, {x} and {y}, no spaces, max 127 chars.'); return; }
+  if (!validateSecret(token)) { $('#mapmsg').textContent = t('err_token_fmt', 'Invalid token: no spaces or line breaks (max 96 chars).'); return; }
+  if (!$('#mapname').disabled) {
+    const arr = loadList('radarmash-maps');
+    if (editingMapId) { const i = arr.findIndex(x => x.id === editingMapId); if (i >= 0) arr[i] = {...arr[i], name, url, credit}; }
+    else arr.push({id: 'map-' + Date.now(), name, url, credit, builtin: false});
+    saveList('radarmash-maps', arr);
+  }
+  if (activate) { const patch = {map_url: url, map_credit: credit}; if (token) patch.map_key = token; send(patch); }
+  else if (token) send({map_key: token});
+  else toast(t('saved_toast', 'Saved'));
+  $('#mapkey').value = ''; $('#mapform').hidden = true; editingMapId = null; renderMaps();
+}
+
+// ---------- Weather Providers ----------
+function allWx() { return [...DEFAULT_WX, ...loadList('radarmash-wx')]; }
+function renderWx() {
+  const el = $('#wxlist'); if (!el) return; el.textContent = '';
+  for (const p of allWx()) {
+    const active = cfg.weather_url === p.url;
+    const row = document.createElement('div'); row.className = 'list-item' + (active ? ' active' : '');
+    const meta = document.createElement('div'); meta.className = 'item-meta';
+    const title = document.createElement('div'); title.className = 'item-name';
+    const nm = document.createElement('span'); nm.textContent = itemLabel(p); title.append(nm);
+    title.append(mkPill(p.format || 'open-meteo', p.format === 'openweather' ? 'poll' : 'auto'));
+    if (active && cfg.weather_key_set) title.append(mkPill(t('badge_token_saved', 'Token saved'), 'sse'));
+    if (active) title.append(mkPill(t('badge_active', 'Active'), 'sse'));
+    const u = document.createElement('div'); u.className = 'item-sub'; u.textContent = p.url; meta.append(title, u);
+    const acts = document.createElement('div'); acts.className = 'item-actions';
+    if (!active) {
+      const use = document.createElement('button'); use.type = 'button'; use.className = 'primary sm'; use.textContent = t('activate', 'Activate');
+      use.onclick = () => send({weather_url: p.url, weather_format: p.format || 'open-meteo', weather_auth: p.auth || 'none'});
+      acts.append(use);
+    }
+    const ed = document.createElement('button'); ed.type = 'button'; ed.className = 'secondary sm'; ed.textContent = t('edit', 'Edit');
+    ed.onclick = () => openWxForm(p); acts.append(ed);
+    if (!p.builtin) {
+      const del = document.createElement('button'); del.type = 'button'; del.className = 'danger sm'; del.textContent = t('delete', 'Delete');
+      del.onclick = () => { if (!confirm(t('confirm_remove_item', 'Remove "{name}" from list?').replace('{name}', itemLabel(p)))) return; saveList('radarmash-wx', loadList('radarmash-wx').filter(x => x.id !== p.id)); renderWx(); };
+      acts.append(del);
+    }
+    row.append(meta, acts); el.append(row);
+  }
+}
+function openWxForm(p) {
+  editingWxId = p && !p.builtin ? p.id : null;
+  $('#wxname').value = p ? itemLabel(p) : '';
+  $('#wxname').disabled = !!(p && p.builtin);
+  $('#wxfmt').value = p ? (p.format || 'open-meteo') : 'open-meteo';
+  $('#wxurl').value = p ? p.url : OPEN_METEO_URL;
+  $('#wxurl').disabled = !!(p && p.builtin);
+  $('#wxauth').value = p ? (p.auth || 'none') : 'none';
+  $('#wxkey').value = '';
+  $('#wxclearkey').hidden = !(p && cfg.weather_url === p.url && cfg.weather_key_set);
+  $('#wxmsg').textContent = '';
+  $('#wxform').hidden = false;
+}
+function submitWx(activate) {
+  const name = $('#wxname').value.trim(), fmt = $('#wxfmt').value, url = $('#wxurl').value.trim(), auth = $('#wxauth').value, token = $('#wxkey').value;
+  if (!name || !/^https?:\/\/\S+$/.test(url) || url.length > 415) { $('#wxmsg').textContent = t('err_wx_url', 'Enter a valid name and http(s):// URL (max 415 chars).'); return; }
+  if (!validateSecret(token)) { $('#wxmsg').textContent = t('err_token_fmt', 'Invalid token: no spaces or line breaks (max 96 chars).'); return; }
+  if (!$('#wxname').disabled) {
+    const arr = loadList('radarmash-wx');
+    if (editingWxId) { const i = arr.findIndex(x => x.id === editingWxId); if (i >= 0) arr[i] = {...arr[i], name, format: fmt, url, auth}; }
+    else arr.push({id: 'wx-' + Date.now(), name, format: fmt, url, auth, builtin: false});
+    saveList('radarmash-wx', arr);
+  }
+  const patch = {weather_url: url, weather_format: fmt, weather_auth: auth};
+  if (token) patch.weather_key = token;
+  if (activate || token) send(patch); else toast(t('saved_toast', 'Saved'));
+  $('#wxkey').value = ''; $('#wxform').hidden = true; editingWxId = null; renderWx();
+}
+
+// ---------- NTP Servers ----------
+function allNtp() { return [...DEFAULT_NTP, ...loadList('radarmash-ntp')]; }
+function renderNtp() {
+  const el = $('#ntplist'); if (!el) return; el.textContent = '';
+  for (const p of allNtp()) {
+    const active = (cfg.ntp_primary || 'pool.ntp.org') === p.primary && (cfg.ntp_secondary || '') === (p.secondary || '');
+    const row = document.createElement('div'); row.className = 'list-item' + (active ? ' active' : '');
+    const meta = document.createElement('div'); meta.className = 'item-meta';
+    const title = document.createElement('div'); title.className = 'item-name';
+    const nm = document.createElement('span'); nm.textContent = itemLabel(p); title.append(nm);
+    if (active) title.append(mkPill(t('badge_active', 'Active'), 'sse'));
+    const u = document.createElement('div'); u.className = 'item-sub'; u.textContent = [p.primary, p.secondary].filter(Boolean).join(' · '); meta.append(title, u);
+    const acts = document.createElement('div'); acts.className = 'item-actions';
+    if (!active) {
+      const use = document.createElement('button'); use.type = 'button'; use.className = 'primary sm'; use.textContent = t('activate', 'Activate');
+      use.onclick = () => send({ntp_primary: p.primary, ntp_secondary: p.secondary || ''});
+      acts.append(use);
+    }
+    if (!p.builtin) {
+      const del = document.createElement('button'); del.type = 'button'; del.className = 'danger sm'; del.textContent = t('delete', 'Delete');
+      del.onclick = () => { if (!confirm(t('confirm_remove_item', 'Remove "{name}" from list?').replace('{name}', itemLabel(p)))) return; saveList('radarmash-ntp', loadList('radarmash-ntp').filter(x => x.id !== p.id)); renderNtp(); };
+      acts.append(del);
+    }
+    row.append(meta, acts); el.append(row);
+  }
+}
+
+// ---------- Logo Providers ----------
+function allLogos() { return [...DEFAULT_LOGOS, ...loadList('radarmash-logos')]; }
+function renderLogos() {
+  const el = $('#logolist'); if (!el) return; el.textContent = '';
+  const cur = cfg.logo_url || '';
+  let matched = false;
+  for (const p of allLogos()) {
+    const active = cur === p.url && cur !== '';
+    if (active) matched = true;
+    const row = document.createElement('div'); row.className = 'list-item' + (active ? ' active' : '');
+    const meta = document.createElement('div'); meta.className = 'item-meta';
+    const title = document.createElement('div'); title.className = 'item-name';
+    const nm = document.createElement('span'); nm.textContent = itemLabel(p); title.append(nm);
+    if (active) title.append(mkPill(t('badge_active', 'Active'), 'sse'));
+    const u = document.createElement('div'); u.className = 'item-sub'; u.textContent = p.url; meta.append(title, u);
+    const acts = document.createElement('div'); acts.className = 'item-actions';
+    if (!active) {
+      const use = document.createElement('button'); use.type = 'button'; use.className = 'primary sm'; use.textContent = t('activate', 'Activate');
+      use.onclick = () => send({logo_url: p.url, logos: true});
+      acts.append(use);
+    }
+    if (!p.builtin) {
+      const del = document.createElement('button'); del.type = 'button'; del.className = 'danger sm'; del.textContent = t('delete', 'Delete');
+      del.onclick = () => { if (!confirm(t('confirm_remove_item', 'Remove "{name}" from list?').replace('{name}', itemLabel(p)))) return; saveList('radarmash-logos', loadList('radarmash-logos').filter(x => x.id !== p.id)); renderLogos(); };
+      acts.append(del);
+    }
+    row.append(meta, acts); el.append(row);
+  }
+  if (cur && !matched) {
+    const row = document.createElement('div'); row.className = 'list-item active';
+    const meta = document.createElement('div'); meta.className = 'item-meta';
+    const title = document.createElement('div'); title.className = 'item-name';
+    const nm = document.createElement('span'); nm.textContent = cur; title.append(nm, mkPill(t('badge_active', 'Active'), 'sse'));
+    meta.append(title); row.append(meta); el.append(row);
+  }
+}
+function submitLogo(activate) {
+  const name = $('#logoname').value.trim(), url = $('#logourlinput').value.trim();
+  if (!name || !/^https?:\/\/\S+$/.test(url) || !url.includes('{icao}') || url.length > 127) {
+    $('#logomsg').textContent = t('err_logo_url', 'Enter a name and http(s):// URL containing {icao} (max 127 chars).'); return;
+  }
+  const arr = loadList('radarmash-logos');
+  arr.push({id: 'logo-' + Date.now(), name, url, builtin: false});
+  saveList('radarmash-logos', arr);
+  if (activate) send({logo_url: url, logos: true}); else toast(t('saved_toast', 'Saved'));
+  $('#logoform').hidden = true; renderLogos();
+}
+function submitNtp(activate) {
+  const name = $('#ntpname').value.trim(), prim = $('#ntpprim').value.trim(), sec = $('#ntpsec').value.trim();
+  const hostRe = /^[A-Za-z0-9.-]+$/;
+  if (!name || !prim || !hostRe.test(prim) || (sec && !hostRe.test(sec))) { $('#ntpmsg').textContent = t('err_ntp_host', 'Enter a valid name and hostname/IPv4 (no http://, port or spaces).'); return; }
+  const arr = loadList('radarmash-ntp');
+  arr.push({id: 'ntp-' + Date.now(), name, primary: prim, secondary: sec, builtin: false});
+  saveList('radarmash-ntp', arr);
+  if (activate) send({ntp_primary: prim, ntp_secondary: sec}); else toast(t('saved_toast', 'Saved'));
+  $('#ntpform').hidden = true; renderNtp();
+}
+
+// ---------- Tabs ----------
+function openTab(id) {
+  for (const x of $$('nav.tabs button')) x.classList.toggle('on', x.dataset.tab === id);
+  for (const p of $$('.tab')) p.classList.toggle('on', p.id === 'tab-' + id);
+  if (id === 'radar' && pick.el) pickDraw();
+  try { localStorage.setItem('radarmash-tab', id); } catch (e) {}
+}
+for (const b of $$('nav.tabs button')) b.onclick = () => openTab(b.dataset.tab);
+try { const tb = localStorage.getItem('radarmash-tab'); if (tb && $(`#tab-${tb}`)) openTab(tb); } catch (e) {}
+
+// ---------- Control key ----------
 let key = ''; try { key = localStorage.getItem('radarmash-key') || ''; } catch (e) {}
 function rememberKey(k) { key = k; try { k ? localStorage.setItem('radarmash-key', k) : localStorage.removeItem('radarmash-key'); } catch (e) {} }
 async function ask(url, opt = {}) {
   const go = () => fetch(url, {...opt, headers: {...(opt.headers || {}), ...(key ? {'X-Key': key} : {})}});
   let r = await go();
   if (r.status === 401) {
-    const k = prompt('This radar has a control key. Enter it to change settings:');
+    const k = prompt(t('prompt_key', 'This radar requires a control key. Enter it to continue:'));
     if (k) { rememberKey(k.trim()); r = await go(); }
   }
   return r;
 }
 const hm = m => String(m / 60 | 0).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
-
-function flash() { const s = $('#saved'); s.classList.add('on'); clearTimeout(flash.t); flash.t = setTimeout(() => s.classList.remove('on'), 900); }
+const fmtUp = ms => {
+  const s = Math.floor((ms || 0) / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
+};
+function toast(msg) {
+  const el = $('#toast'); el.textContent = msg || t('saved_toast', 'Saved'); el.classList.add('on');
+  clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), 1300);
+}
+async function copyText(txt) {
+  try { await navigator.clipboard.writeText(txt); toast(t('copied_toast', 'Copied!')); }
+  catch (e) { toast(t('err_copy_manual', 'Select and copy manually')); }
+}
+function describeFeedBadge(url, proto) {
+  const b = $('#feedbadge');
+  if (!url) { b.textContent = '—'; b.className = 'pill'; return; }
+  const wantsSse = proto === 'sse' || (proto === 'auto' && url.startsWith('http://') && url.includes('/stream'));
+  if (wantsSse && url.startsWith('http://')) { b.textContent = 'SSE'; b.className = 'pill sse'; }
+  else if (wantsSse && !url.startsWith('http://')) { b.textContent = 'HTTPS (HTTP)'; b.className = 'pill poll'; }
+  else if (url.startsWith('http://')) { b.textContent = t('badge_http_local', 'LOCAL HTTP'); b.className = 'pill poll'; }
+  else { b.textContent = t('badge_https', 'HTTPS'); b.className = 'pill'; }
+}
+function syncRangeUi(val) {
+  const v = Math.max(5, Math.min(400, Math.round(Number(val) || 40)));
+  if (document.activeElement !== $('#rangeslider')) $('#rangeslider').value = String(v);
+  if (document.activeElement !== $('#rangenum')) $('#rangenum').value = String(v);
+  $('#rangelbl').textContent = v + ' km';
+  for (const b of $$('#rangepresets button')) b.classList.toggle('on', Number(b.dataset.range) === v);
+}
+function updateApiExamples() {
+  const p = $('#apiparam').value, v = $('#apival').value.trim();
+  const keyQ = cfg.api_key_set ? '&key=YOUR_KEY' : '';
+  const url = `${location.origin}/api/do?${encodeURIComponent(p)}=${encodeURIComponent(v)}${keyQ}`;
+  $('#apibase').textContent = location.origin;
+  $('#apiauthstate').textContent = cfg.api_key_set ? t('api_auth_on', 'active (X-Key or ?key=)') : t('api_auth_off', 'disabled (open on LAN)');
+  $('#apicurl').textContent = `curl -sS "${url}"`;
+  $('#haysnip').textContent =
+`rest_command:
+  radarmash_do:
+    url: "${location.origin}/api/do?{{ query }}${keyQ}"
+    method: GET`;
+}
 async function send(change) {
   try {
     const r = await ask('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(change)});
-    if (r.ok) { cfg = await r.json(); fill(); flash(); }
-  } catch (e) { $('#status').textContent = 'not reachable'; }
+    if (r.ok) { cfg = await r.json(); fill(); toast(t('saved_toast', 'Saved')); }
+  } catch (e) { $('#hdrsummary').textContent = t('no_comm', 'No communication'); $('#dot').className = 'dot err'; }
+}
+function renderClockPreview() {
+  const rawSz = Number($('#clksize').value);
+  const sz = Math.max(10, Math.min(40, Math.round(rawSz === 1 ? 10 : rawSz === 2 ? 16 : rawSz === 3 ? 24 : (rawSz || 16))));
+  const st = Number($('#clkstyle').value) || 0;
+  const cx = Math.max(0, Math.min(359, Math.round(Number($('#clkx').value) || 180)));
+  const cy = Math.max(0, Math.min(359, Math.round(Number($('#clky').value) || 312)));
+  const fg = $('#clkfg').value || '#8cffbe';
+  const bg = $('#clkbg').value || '#000e08';
+  $('#clksizelbl').textContent = sz + ' px';
+  $('#clkxlbl').textContent = cx;
+  $('#clkylbl').textContent = cy;
+  $('#clkfghex').textContent = fg;
+  $('#clkbghex').textContent = bg;
+  $('#clkbg').disabled = st === 1;
+  const el = $('#clksample');
+  el.hidden = !$('#clkshow').checked;
+  el.style.left = (cx / 2) + 'px';
+  el.style.top = (cy / 2) + 'px';
+  el.style.fontSize = (sz / 2) + 'px';
+  el.style.color = fg;
+  if (st === 0) { el.style.background = bg + 'cc'; el.style.textShadow = 'none'; }
+  else if (st === 2) { el.style.background = 'transparent'; el.style.textShadow = `-1px -1px 0 ${bg}, 0 -1px 0 ${bg}, 1px -1px 0 ${bg}, -1px 0 0 ${bg}, 1px 0 0 ${bg}, -1px 1px 0 ${bg}, 0 1px 0 ${bg}, 1px 1px 0 ${bg}`; }
+  else { el.style.background = 'transparent'; el.style.textShadow = 'none'; }
 }
 function fill() {
   for (const el of $$('[data-k]')) {
@@ -151,30 +1904,105 @@ function fill() {
     if (v === undefined || el === document.activeElement) continue;
     if (el.type === 'checkbox') el.checked = !!v; else el.value = String(v);
   }
-  for (const el of $$('[data-show]')) el.textContent = cfg[el.dataset.show] + '%';
-  for (const el of $$('[data-secs]')) el.textContent = 'once round in ' + cfg[el.dataset.secs] + ' s';
+  describeFeedBadge(cfg.feed_url || '', cfg.feed_proto || 'auto');
+  renderProviders(); renderMaps(); renderWx(); renderNtp(); renderLogos();
+  if ($('#mapcreditwarn')) $('#mapcreditwarn').hidden = !(cfg.map && !String(cfg.map_credit || '').trim());
+  if ($('#logobghex')) $('#logobghex').textContent = cfg.logo_bg_color || '#f0f4f2';
+  if ($('#logobgcolor')) $('#logobgcolor').disabled = Number(cfg.logo_bg_style) === 1;
+  const rmask = Number(cfg.page_rot_mask ?? 15);
+  const rdwell = Array.isArray(cfg.page_dwell_s) && cfg.page_dwell_s.length === 4 ? cfg.page_dwell_s : [60, 10, 10, 10];
+  for (let i = 0; i < 4; i++) {
+    const ck = $(`#rotck${i}`), sc = $(`#rotsec${i}`);
+    if (ck) ck.checked = !!(rmask & (1 << i));
+    if (sc && document.activeElement !== sc) sc.value = String(rdwell[i]);
+  }
+  loadClockInputs();
+  if (cfg.range_km !== undefined) syncRangeUi(cfg.range_km);
+  const perTurn = t('sec_per_turn', 's / turn');
+  for (const el of $$('[data-show]')) el.textContent = (cfg[el.dataset.show] ?? 0) + '%';
+  for (const el of $$('[data-secs]')) el.textContent = `${cfg[el.dataset.secs] ?? 4} ${perTurn}`;
+  for (const b of $$('[data-glow]')) b.classList.toggle('on', Number(b.dataset.glow) === Number(cfg.sweep_glow));
   for (const el of $$('#toggles input')) el.checked = !!cfg[el.name];
-  $('#utcoff').hidden = !!cfg.utc_auto;
+  const cf = String(cfg.card_fields || '1347');
+  for (const el of $$('#cardfieldsbox input')) el.checked = cf.includes(el.value);
+  const am = Number(cfg.alert_mask ?? 13);
+  for (const el of $$('#alertmaskbox input')) el.checked = !!(am & Number(el.value));
+  const wm = Number(cfg.wx_mask ?? 4095);
+  for (const el of $$('#wxmaskbox input')) el.checked = !!(wm & Number(el.value));
+  $('#utcoffwrap').hidden = !!cfg.utc_auto;
+  $('#dstwrap').hidden = !!cfg.utc_auto;
+  $('#wxlatwrap').hidden = cfg.wx_follow_home !== false;
+  $('#wxlonwrap').hidden = cfg.wx_follow_home !== false;
+  $('#maptimes').hidden = Number(cfg.map_schedule) !== 1;
   for (const el of $$('[data-time]')) if (el !== document.activeElement && cfg[el.dataset.time] !== undefined) el.value = hm(cfg[el.dataset.time]);
-  $('#nighttimes').hidden = cfg.night !== 2; $('#nightrow').hidden = !cfg.night;
-  $('#keystate').textContent = cfg.api_key_set ? 'a key is set' : 'no key: anyone on your network can change settings';
+  $('#nighttimes').hidden = cfg.night !== 2;
+  $('#nightrow').hidden = !cfg.night;
+  $('#keystate').textContent = cfg.api_key_set ? t('key_active', 'Key active: changes require auth.') : t('key_none', 'No key: anyone on LAN can edit.');
   $('#keyclear').hidden = !cfg.api_key_set;
-  $('#doex').textContent = location.origin + '/api/do?page=weather' + (cfg.api_key_set ? '&key=…' : '');
+  $('#hdrhost').textContent = location.host;
   if (document.activeElement !== $('#lat') && document.activeElement !== $('#lon') && cfg.home_set) { $('#lat').value = cfg.home_lat; $('#lon').value = cfg.home_lon; }
   if (pick.el) pickDraw();
-  $('#homehint').textContent = cfg.home_set ? '' : 'No position set yet, so live aircraft cannot be shown. It is stored on the radar only.';
+  $('#homehint').textContent = cfg.home_set ? '' : t('no_home_hint', 'No location set — demo traffic active.');
+  updateApiExamples();
 }
 function build() {
-  for (let m = -720; m <= 840; m += 30) {                 // UTC-12:00 to UTC+14:00
+  const uiSel = $('#uiLang');
+  if (uiSel && !uiSel.options.length) {
+    for (const [c, n] of UI_LANGS) uiSel.add(new Option(n, c));
+    uiSel.value = pickInitialLang();
+    uiSel.onchange = () => applyUiLang(uiSel.value);
+  }
+  const cp = $('#citypreset');
+  if (cp && cp.options.length <= 1) {
+    for (const [ll, nm] of CITIES) cp.add(new Option(nm, ll));
+    cp.onchange = () => { if (!cp.value) return; const [la, lo] = cp.value.split(',').map(Number); pickMove(la, lo, true); };
+  }
+  for (const [code, i18nKey, lbl] of CARD_FIELD_DEFS) {
+    const l = document.createElement('label'); l.className = 'sw';
+    const txt = document.createElement('span'); txt.dataset.i18n = i18nKey; txt.textContent = t(i18nKey, lbl);
+    const box = document.createElement('span'); box.className = 'sw-box';
+    const c = document.createElement('input'); c.type = 'checkbox'; c.value = code;
+    c.onchange = () => {
+      const sel = $$('#cardfieldsbox input:checked').map(x => x.value);
+      if (sel.length === 0) { c.checked = true; return; }
+      if (sel.length > 6) { c.checked = false; toast(t('err_card_max', 'Max 6 card fields')); return; }
+      send({card_fields: sel.join('')});
+    };
+    const tr = document.createElement('span'); tr.className = 'sw-track';
+    box.append(c, tr); l.append(txt, box); $('#cardfieldsbox').append(l);
+  }
+  for (const [bit, i18nKey, lbl] of ALERT_MASK_DEFS) {
+    const l = document.createElement('label'); l.className = 'sw';
+    const txt = document.createElement('span'); txt.dataset.i18n = i18nKey; txt.textContent = t(i18nKey, lbl);
+    const box = document.createElement('span'); box.className = 'sw-box';
+    const c = document.createElement('input'); c.type = 'checkbox'; c.value = String(bit);
+    c.onchange = () => send({alert_mask: $$('#alertmaskbox input:checked').reduce((a, x) => a | Number(x.value), 0)});
+    const tr = document.createElement('span'); tr.className = 'sw-track';
+    box.append(c, tr); l.append(txt, box); $('#alertmaskbox').append(l);
+  }
+  for (const [bit, i18nKey, lbl] of WX_MASK_DEFS) {
+    const l = document.createElement('label'); l.className = 'sw';
+    const txt = document.createElement('span'); txt.dataset.i18n = i18nKey; txt.textContent = t(i18nKey, lbl);
+    const box = document.createElement('span'); box.className = 'sw-box';
+    const c = document.createElement('input'); c.type = 'checkbox'; c.value = String(bit);
+    c.onchange = () => send({wx_mask: $$('#wxmaskbox input:checked').reduce((a, x) => a | Number(x.value), 0)});
+    const tr = document.createElement('span'); tr.className = 'sw-track';
+    box.append(c, tr); l.append(txt, box); $('#wxmaskbox').append(l);
+  }
+  for (let m = -720; m <= 840; m += 30) {
     const a = Math.abs(m), o = document.createElement('option');
     o.value = m; o.textContent = 'UTC' + (m < 0 ? '−' : '+') + String(a / 60 | 0).padStart(2, '0') + ':' + String(a % 60).padStart(2, '0');
     $('#utcoff').append(o);
   }
   for (const k of Object.keys(NAMES)) {
     if (!(k in cfg)) continue;
-    const l = document.createElement('label'), c = document.createElement('input');
-    c.type = 'checkbox'; c.name = k; c.onchange = () => send({[k]: c.checked});
-    l.append(c, ' ' + NAMES[k]); $('#toggles').append(l);
+    const [i18nKey, lbl] = NAMES[k];
+    const l = document.createElement('label'); l.className = 'sw';
+    const txt = document.createElement('span'); txt.dataset.i18n = i18nKey; txt.textContent = t(i18nKey, lbl);
+    const box = document.createElement('span'); box.className = 'sw-box';
+    const c = document.createElement('input'); c.type = 'checkbox'; c.name = k; c.onchange = () => send({[k]: c.checked});
+    const tr = document.createElement('span'); tr.className = 'sw-track';
+    box.append(c, tr); l.append(txt, box); $('#toggles').append(l);
   }
   for (const el of $$('[data-k]')) {
     const k = el.dataset.k;
@@ -182,54 +2010,178 @@ function build() {
                      : (el.type === 'number' || el.type === 'range' || 'num' in el.dataset) ? Number(el.value) : el.value;
     el.addEventListener('change', () => send({[k]: read()}));
     if (el.type === 'range') el.addEventListener('input', () => {
-      const s = $(`[data-show="${k}"]`), t = $(`[data-secs="${k}"]`);
+      const s = $(`[data-show="${k}"]`), sc = $(`[data-secs="${k}"]`);
       if (s) s.textContent = el.value + '%';
-      if (t) t.textContent = 'once round in ' + el.value + ' s';
+      if (sc) sc.textContent = `${el.value} ${t('sec_per_turn', 's / turn')}`;
+      if (k === 'sweep_glow') for (const b of $$('[data-glow]')) b.classList.toggle('on', Number(b.dataset.glow) === Number(el.value));
     });
   }
-  for (const el of $$('[data-time]')) el.addEventListener('change', () => {
-    const [h, m] = el.value.split(':').map(Number);
-    if (h >= 0 && m >= 0) send({[el.dataset.time]: h * 60 + m});
+  $('#rangeslider').addEventListener('input', () => {
+    const v = Number($('#rangeslider').value);
+    $('#rangenum').value = String(v); $('#rangelbl').textContent = v + ' km';
+    cfg.range_km = v; if (pick.el) schedulePickDraw();
+    for (const b of $$('#rangepresets button')) b.classList.toggle('on', Number(b.dataset.range) === v);
   });
-  for (const b of $$('[data-do]')) b.onclick = async () => { await ask('/api/do?' + b.dataset.do); status(); };
+  $('#rangeslider').addEventListener('change', () => send({range_km: Number($('#rangeslider').value)}));
+  $('#rangenum').addEventListener('input', () => {
+    const v = Number($('#rangenum').value);
+    if (v >= 5 && v <= 400) {
+      $('#rangeslider').value = String(Math.round(v)); $('#rangelbl').textContent = Math.round(v) + ' km';
+      cfg.range_km = Math.round(v); if (pick.el) schedulePickDraw();
+      for (const b of $$('#rangepresets button')) b.classList.toggle('on', Number(b.dataset.range) === Math.round(v));
+    }
+  });
+  for (const b of $$('#rangepresets button')) b.onclick = () => { const v = Number(b.dataset.range); $('#rangeslider').value = String(v); $('#rangenum').value = String(v); send({range_km: v}); };
+  for (const b of $$('[data-glow]')) b.onclick = () => send({sweep_glow: Number(b.dataset.glow)});
+  for (const b of $$('#clkpages button')) b.onclick = () => { clkPage = Number(b.dataset.clkpage) || 0; loadClockInputs(); };
+  for (const id of ['#clkshow', '#clksize', '#clkstyle', '#clkx', '#clky', '#clkfg', '#clkbg']) {
+    $(id).addEventListener('input', renderClockPreview);
+    $(id).addEventListener('change', () => commitClockPage(readClockForm()));
+  }
+  for (const b of $$('[data-clkpos]')) b.onclick = () => {
+    const [x, y] = b.dataset.clkpos.split(',').map(Number);
+    $('#clkx').value = String(x); $('#clky').value = String(y);
+    renderClockPreview(); commitClockPage(readClockForm());
+  };
+  $('#clkcopyall').onclick = () => { const cur = readClockForm(); send({clocks: [0, 1, 2, 3].map(() => ({...cur}))}); };
+  $('#clkreset').onclick = () => commitClockPage(CLK_DEF());
+  {
+    const prev = $('#clkprev'); let drag = false;
+    const setFromEvent = (e, commit) => {
+      const rc = prev.getBoundingClientRect();
+      const x = Math.max(0, Math.min(359, Math.round((e.clientX - rc.left) / rc.width * 360)));
+      const y = Math.max(0, Math.min(359, Math.round((e.clientY - rc.top) / rc.height * 360 - 8)));
+      $('#clkx').value = String(x); $('#clky').value = String(y);
+      renderClockPreview(); if (commit) commitClockPage(readClockForm());
+    };
+    prev.addEventListener('pointerdown', e => { drag = true; prev.setPointerCapture(e.pointerId); setFromEvent(e, false); });
+    prev.addEventListener('pointermove', e => { if (drag) setFromEvent(e, false); });
+    prev.addEventListener('pointerup', e => { if (drag) { drag = false; setFromEvent(e, true); } });
+    prev.addEventListener('pointercancel', () => { drag = false; });
+  }
+  const rotgrid = $('#rotgrid');
+  if (rotgrid && !rotgrid.children.length) {
+    for (let i = 0; i < 4; i++) {
+      const wrap = document.createElement('div'); wrap.className = 'field';
+      const sw = document.createElement('label'); sw.className = 'sw';
+      const sp = document.createElement('span'); sp.dataset.i18n = CLK_KEYS[i]; sp.textContent = clkName(i);
+      const box = document.createElement('span'); box.className = 'sw-box';
+      const ck = document.createElement('input'); ck.type = 'checkbox'; ck.id = 'rotck' + i;
+      ck.onchange = () => { let mask = 0; for (let k = 0; k < 4; k++) if ($('#rotck' + k).checked) mask |= (1 << k); send({page_rot_mask: mask}); };
+      const tr = document.createElement('span'); tr.className = 'sw-track';
+      box.append(ck, tr); sw.append(sp, box);
+      const sec = document.createElement('input'); sec.type = 'number'; sec.min = '0'; sec.step = '1'; sec.id = 'rotsec' + i; sec.placeholder = 's';
+      sec.onchange = () => send({page_dwell_s: [0, 1, 2, 3].map(k => Math.max(0, Math.floor(Number($('#rotsec' + k).value) || 0)))});
+      wrap.append(sw, sec); rotgrid.append(wrap);
+    }
+  }
+  for (const b of $$('[data-logobg]')) b.onclick = () => { const [st, col] = b.dataset.logobg.split(','); send({logo_bg_style: Number(st), logo_bg_color: col}); };
+  if ($('#logobgcolor')) $('#logobgcolor').addEventListener('input', () => { $('#logobghex').textContent = $('#logobgcolor').value; });
+  $('#logoadd').onclick = () => { $('#logoname').value = ''; $('#logourlinput').value = ''; $('#logomsg').textContent = ''; $('#logoform').hidden = false; };
+  $('#logocancel').onclick = () => { $('#logoform').hidden = true; };
+  $('#logosave').onclick = () => submitLogo(false);
+  $('#logosaveuse').onclick = () => submitLogo(true);
+  $('#logodisable').onclick = () => send({logo_url: '', logos: false});
+  $('#provadd').onclick = () => openProvForm(null);
+  $('#provcancel').onclick = () => { $('#provform').hidden = true; editingProvId = null; $('#provkey').value = ''; };
+  $('#provsave').onclick = () => submitProv(false);
+  $('#provsaveuse').onclick = () => submitProv(true);
+  $('#provclearkey').onclick = () => { if (!confirm(t('confirm_rm_feed_key', 'Remove the ADS-B token saved on the radar?'))) return; send({feed_key: ''}); $('#provform').hidden = true; };
+  $('#mapadd').onclick = () => openMapForm(null);
+  $('#mapcancel').onclick = () => { $('#mapform').hidden = true; editingMapId = null; $('#mapkey').value = ''; };
+  $('#mapsave').onclick = () => submitMap(false);
+  $('#mapsaveuse').onclick = () => submitMap(true);
+  $('#mapclearkey').onclick = () => { if (!confirm(t('confirm_rm_map_key', 'Remove the map token saved on the radar?'))) return; send({map_key: ''}); $('#mapform').hidden = true; };
+  $('#mapcreditrestore').onclick = () => {
+    const hit = allMaps().find(m => m.url === cfg.map_url && m.credit);
+    send({map_credit: hit ? hit.credit : '(c) OpenStreetMap'});
+  };
+  $('#wxadd').onclick = () => openWxForm(null);
+  $('#wxcancel').onclick = () => { $('#wxform').hidden = true; editingWxId = null; $('#wxkey').value = ''; };
+  $('#wxsave').onclick = () => submitWx(false);
+  $('#wxsaveuse').onclick = () => submitWx(true);
+  $('#wxclearkey').onclick = () => { if (!confirm(t('confirm_rm_wx_key', 'Remove the weather token saved on the radar?'))) return; send({weather_key: ''}); $('#wxform').hidden = true; };
+  $('#ntpadd').onclick = () => { $('#ntpname').value = ''; $('#ntpprim').value = ''; $('#ntpsec').value = ''; $('#ntpmsg').textContent = ''; $('#ntpform').hidden = false; };
+  $('#ntpcancel').onclick = () => { $('#ntpform').hidden = true; };
+  $('#ntpsave').onclick = () => submitNtp(false);
+  $('#ntpsaveuse').onclick = () => submitNtp(true);
+  $('#ntpsync').onclick = async () => { const r = await ask('/api/ntp/sync', {method:'POST'}); toast(r.ok ? t('toast_ntp_req', 'Sync requested') : t('toast_wait_10s', 'Wait 10s')); setTimeout(status, 1000); };
+  $('#ntpreset').onclick = () => send({ntp_primary: 'pool.ntp.org', ntp_secondary: 'time.cloudflare.com'});
+  $('#wakebtn').onclick = async () => { await ask('/api/wake', {method:'POST'}); toast(t('toast_woke_5m', 'Screen woken for 5 min')); status(); };
+  $('#otacheck').onclick = async () => {
+    $('#otastat').textContent = t('ota_checking', 'Checking…');
+    try {
+      const r = await ask('/api/ota/check', {method:'POST'}); const j = await r.json();
+      $('#otastat').textContent = j.ok ? (j.update_available ? `${t('ota_available', 'Update available')}: ${j.latest}` : `${t('ota_up_to_date', 'Up to date')} (${j.current})`) : `${t('ota_error', 'Check error')}: ${j.status || r.status}`;
+    } catch (e) { $('#otastat').textContent = t('no_comm', 'No communication'); }
+  };
+  $('#rebootbtn').onclick = async () => {
+    if (!confirm(t('confirm_reboot', 'Restart the radar now?'))) return;
+    await ask('/api/reboot', {method:'POST'}); toast(t('done_toast', 'Done')); setTimeout(load, 1500);
+  };
+  $('#alerttestbtn').onclick = async () => {
+    if (!confirm(t('confirm_alert_test', 'Simulate TEST7700 alert for 3 minutes?'))) return;
+    await ask('/api/alert-test', {method:'POST'}); toast(t('done_toast', 'Done'));
+  };
+  $('#factoryreset').onclick = async () => {
+    if (!confirm(t('confirm_factory_1', 'Factory reset? ALL settings and saved Wi-Fi networks will be erased.'))) return;
+    if (!confirm(t('confirm_factory_2', 'Confirm full reset? The radar will restart into setup hotspot mode.'))) return;
+    await ask('/api/factory-reset', {method:'POST'}); toast(t('toast_reset_started', 'Reset started'));
+  };
+  for (const el of $$('[data-time]')) el.addEventListener('change', () => { const [h, m] = el.value.split(':').map(Number); if (h >= 0 && m >= 0) send({[el.dataset.time]: h * 60 + m}); });
+  for (const b of $$('[data-do]')) b.onclick = async () => { await ask('/api/do?' + b.dataset.do); toast(t('cmd_sent', 'Command sent')); status(); };
+  for (const b of $$('[data-post]')) b.onclick = async () => { await ask(b.dataset.post, {method:'POST'}); toast(t('done_toast', 'Done')); setTimeout(load, 400); };
+  const DEF_VALS = {page:'weather', range:'120', brightness:'40', temp_unit:'0', wind_unit:'2', dist_unit:'0', press:'double', alert:'test', select:'BAW123', refresh_s:'1', sweep:'toggle', map:'toggle', labels:'toggle', alerts:'off', clock:'toggle', metric:'on'};
+  $('#apiparam').onchange = () => { $('#apival').value = DEF_VALS[$('#apiparam').value] || ''; updateApiExamples(); };
+  $('#apival').oninput = updateApiExamples;
+  $('#apicopyurl').onclick = () => { const p = $('#apiparam').value, v = $('#apival').value.trim(); copyText(`${location.origin}/api/do?${encodeURIComponent(p)}=${encodeURIComponent(v)}${cfg.api_key_set && key ? '&key=' + encodeURIComponent(key) : ''}`); };
+  $('#apicopycurl').onclick = () => copyText($('#apicurl').textContent);
+  $('#copyha').onclick = () => copyText($('#haysnip').textContent);
+  $('#apitest').onclick = async () => {
+    const p = $('#apiparam').value, v = $('#apival').value.trim(), out = $('#apiout');
+    out.hidden = false; out.textContent = t('api_sending', 'Sending…');
+    try { const r = await ask(`/api/do?${encodeURIComponent(p)}=${encodeURIComponent(v)}`); out.textContent = `HTTP ${r.status}\n${await r.text()}`; status(); }
+    catch (e) { out.textContent = t('no_comm', 'No communication'); }
+  };
   $('#keyset').onclick = async () => {
     const k = $('#keynew').value.trim();
-    if (!/^[A-Za-z0-9._-]{4,24}$/.test(k)) { $('#keystate').textContent = 'Use 4 to 24 letters, digits, dashes, underscores or full stops.'; return; }
-    await send({api_key: k});
-    if (cfg.api_key_set) { rememberKey(k); $('#keynew').value = ''; }
+    if (!/^[A-Za-z0-9._-]{4,24}$/.test(k)) { $('#keystate').textContent = t('err_key_fmt', 'Use 4–24 letters, digits, hyphen, underscore or dot.'); return; }
+    await send({api_key: k}); if (cfg.api_key_set) { rememberKey(k); $('#keynew').value = ''; }
   };
-  $('#keyclear').onclick = async () => { if (!confirm('Remove the control key? Anyone on your network will be able to change settings again.')) return; await send({api_key: ''}); if (!cfg.api_key_set) rememberKey(''); };
-  for (const b of $$('[data-post]')) b.onclick = async () => {
-    if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
-    await ask(b.dataset.post, {method:'POST'}); setTimeout(load, 400);
+  $('#keyclear').onclick = async () => {
+    if (!confirm(t('confirm_rm_key', 'Remove the control key? Any device on the LAN will be able to edit settings.'))) return;
+    await send({api_key: ''}); if (!cfg.api_key_set) rememberKey('');
   };
   $('#keep').onclick = async () => {
-    if (!confirm('Keep this firmware permanently?\n\nAfter this, a restart or power cycle will no longer return to the previous firmware. Only do it once this firmware has been working well on your Wi-Fi.')) return;
-    await ask('/api/keep', {method:'POST'}); status();
+    if (!confirm(t('confirm_keep', 'Keep this firmware permanently?'))) return;
+    await ask('/api/keep', {method:'POST'}); toast(t('toast_fw_kept', 'Firmware confirmed')); status();
   };
   $('#fwgo').onclick = async () => {
     const f = $('#fwfile').files[0], msg = $('#fwmsg');
-    if (!f) { msg.textContent = 'Choose a RadarMASH firmware file (.bin) first.'; return; }
-    if (!confirm('Upload ' + f.name + '?\n\nThe firmware running now becomes the permanent fallback, replacing whatever is in the other slot (including the original firmware, if that is what is there). The new firmware then starts on trial.')) return;
-    $('#fwgo').disabled = true; msg.textContent = 'Uploading ' + Math.round(f.size / 1024) + ' KB… do not unplug the radar.';
+    if (!f) { msg.textContent = t('err_pick_bin', 'Choose a RadarMASH .bin file first.'); return; }
+    if (!confirm(t('confirm_ota', 'Upload {name}? The current firmware becomes the rollback slot.').replace('{name}', f.name))) return;
+    $('#fwgo').disabled = true; msg.textContent = t('ota_uploading', 'Uploading {kb} KB… do not unplug.').replace('{kb}', Math.round(f.size / 1024));
     try {
-      const r = await ask('/ota', {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:f});
-      const j = await r.json();
-      msg.textContent = j.ok ? 'Uploaded and checked. The radar is restarting into the new firmware; this page will reconnect.' : 'Not accepted: ' + (j.msg || 'unknown error') + '. Nothing was changed if it failed before writing.';
-    } catch (e) { msg.textContent = 'The upload did not complete. The firmware running now is untouched and still in charge.'; }
+      const r = await ask('/ota', {method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:f}); const j = await r.json();
+      msg.textContent = j.ok ? t('ota_ok_reboot', 'Uploaded and verified! Rebooting…') : `${t('ota_refused', 'Refused')}: ${j.msg || 'error'}`;
+    } catch (e) { msg.textContent = t('ota_fail_intact', 'Upload failed. Current firmware is intact.'); }
     $('#fwgo').disabled = false;
   };
   $('#sethome').onclick = () => {
     const lat = Number($('#lat').value), lon = Number($('#lon').value);
-    if ($('#lat').value === '' || $('#lon').value === '' || !(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) { $('#homehint').textContent = 'Enter a latitude (-90 to 90) and a longitude (-180 to 180).'; return; }
+    if ($('#lat').value === '' || $('#lon').value === '' || !(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180)) {
+      $('#homehint').textContent = t('err_coords', 'Enter latitude (-90 to 90) and longitude (-180 to 180).'); return;
+    }
     send({home_lat: lat, home_lon: lon, live: true});
   };
+  $('#clearhome').onclick = () => { if (!confirm(t('confirm_clear_home', 'Clear location and switch to demo traffic?'))) return; send({home_set: false, live: false}); };
   $('#here').onclick = () => navigator.geolocation ? navigator.geolocation.getCurrentPosition(
       p => { pick.z = Math.max(pick.z, 13); pickMove(p.coords.latitude, p.coords.longitude, true); },
-      () => { $('#homehint').textContent = 'The browser would not give a location; type it in instead.'; })
-    : ($('#homehint').textContent = 'This browser cannot give a location; type it in instead.');
+      () => { $('#homehint').textContent = t('err_geo_denied', 'Browser did not return location; enter coordinates manually.'); })
+    : ($('#homehint').textContent = t('err_geo_na', 'Geolocation unavailable in this browser.'));
 }
-// ---- position picker: a small draggable map. The cross in the middle is the position; nothing is saved until Set. ----
+
+// Position picker map
 const pick = {lat: 51, lon: -1, z: 9, el: null, tiles: new Map()};
 const mx = (lon, z) => (lon + 180) / 360 * 256 * 2 ** z;
 const my = (lat, z) => { const s = Math.sin(lat * Math.PI / 180); return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 256 * 2 ** z; };
@@ -237,6 +2189,7 @@ const lonOf = (x, z) => x / (256 * 2 ** z) * 360 - 180;
 const latOf = (y, z) => { const n = Math.PI - 2 * Math.PI * y / (256 * 2 ** z); return 180 / Math.PI * Math.atan(Math.sinh(n)); };
 function pickDraw() {
   const el = pick.el, w = el.clientWidth, h = el.clientHeight, z = pick.z, n = 2 ** z;
+  if (!w || !h) return;
   const cx = mx(pick.lon, z), cy = my(pick.lat, z), keep = new Set();
   for (let ty = Math.floor((cy - h / 2) / 256); ty <= Math.floor((cy + h / 2) / 256); ty++)
     for (let tx = Math.floor((cx - w / 2) / 256); tx <= Math.floor((cx + w / 2) / 256); tx++) {
@@ -251,52 +2204,107 @@ function pickDraw() {
   const mPerPx = 156543.03392 * Math.cos(pick.lat * Math.PI / 180) / n, d = 2 * (cfg.range_km || 40) * 1000 / mPerPx;
   const ring = el.querySelector('.ring'); ring.style.width = ring.style.height = d + 'px';
 }
+let pickRaf = 0;
+function schedulePickDraw() { if (!pickRaf) pickRaf = requestAnimationFrame(() => { pickRaf = 0; pickDraw(); }); }
 function pickMove(lat, lon, fields) {
   pick.lat = Math.max(-85, Math.min(85, lat)); pick.lon = ((lon + 540) % 360) - 180;
   if (fields) { $('#lat').value = pick.lat.toFixed(5); $('#lon').value = pick.lon.toFixed(5); }
-  pickDraw();
+  schedulePickDraw();
 }
 function pickSetup() {
-  const el = pick.el = $('#pick');
-  let from = null;
+  const el = pick.el = $('#pick'); let from = null;
   el.addEventListener('pointerdown', e => { if (e.target.closest('button,a')) return; from = {x: e.clientX, y: e.clientY, cx: mx(pick.lon, pick.z), cy: my(pick.lat, pick.z)}; el.setPointerCapture(e.pointerId); el.classList.add('drag'); });
   el.addEventListener('pointermove', e => { if (from) pickMove(latOf(from.cy - (e.clientY - from.y), pick.z), lonOf(from.cx - (e.clientX - from.x), pick.z), true); });
   const end = () => { from = null; el.classList.remove('drag'); };
   el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
-  el.addEventListener('wheel', e => { e.preventDefault(); pick.z = Math.max(3, Math.min(18, pick.z + (e.deltaY < 0 ? 1 : -1))); pickDraw(); }, {passive: false});
-  $('#zin').onclick = () => { pick.z = Math.min(18, pick.z + 1); pickDraw(); };
-  $('#zout').onclick = () => { pick.z = Math.max(3, pick.z - 1); pickDraw(); };
-  for (const id of ['#lat', '#lon']) $(id).addEventListener('input', () => {       // typing moves the map too
+  el.addEventListener('wheel', e => { e.preventDefault(); pick.z = Math.max(3, Math.min(18, pick.z + (e.deltaY < 0 ? 1 : -1))); schedulePickDraw(); }, {passive: false});
+  $('#zin').onclick = () => { pick.z = Math.min(18, pick.z + 1); schedulePickDraw(); };
+  $('#zout').onclick = () => { pick.z = Math.max(3, pick.z - 1); schedulePickDraw(); };
+  const setPickTheme = light => {
+    el.classList.toggle('light', light);
+    $('#ztheme').textContent = light ? '\u263E' : '\u2600';
+    try { localStorage.setItem('radarmash-pick-theme', light ? 'light' : 'dark'); } catch (e) {}
+  };
+  let initLight = false;
+  try { initLight = localStorage.getItem('radarmash-pick-theme') === 'light'; } catch (e) {}
+  setPickTheme(initLight);
+  $('#ztheme').onclick = () => setPickTheme(!el.classList.contains('light'));
+  for (const id of ['#lat', '#lon']) $(id).addEventListener('input', () => {
     const lat = Number($('#lat').value), lon = Number($('#lon').value);
     if ($('#lat').value !== '' && $('#lon').value !== '' && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) pickMove(lat, lon, false);
   });
-  window.addEventListener('resize', pickDraw);
-  pickMove(cfg.home_lat, cfg.home_lon, false);
+  window.addEventListener('resize', schedulePickDraw);
+  pickMove(cfg.home_lat || 51, cfg.home_lon || -1, false);
 }
-
-async function fonts() {
-  try { for (const f of await (await ask('/api/fonts')).json()) $('#font').add(new Option(f.name, f.id)); } catch (e) {}
-}
-async function load() { try { cfg = await (await ask('/api/settings')).json(); fill(); } catch (e) {} }
+async function fonts() { try { for (const f of await (await ask('/api/fonts')).json()) $('#font').add(new Option(f.name, f.id)); } catch (e) {} }
+async function load(skipFill) { try { cfg = await (await ask('/api/settings')).json(); if (!skipFill) fill(); } catch (e) {} }
+let statusBusy = false, statusTimer = 0;
 async function status() {
+  if (statusBusy) return;
+  statusBusy = true;
   try {
     const s = await (await ask('/api/status')).json();
-    const bits = [s.live ? (s.aircraft + ' aircraft' + (s.feed_age_s >= 0 ? ', updated ' + s.feed_age_s + ' s ago' : ', waiting for data')) : 'demo traffic'];
-    if (s.feed_error) bits.push(s.feed_error);
-    if (s.map_missing > 0) bits.push(s.map_missing + ' map tiles missing');
-    if (s.fps) bits.push(s.fps + ' frames a second');
-    $('#status').textContent = bits.join(' · ');
-    if (s.device) {
-      $('#device').hidden = false;
-      $('#fw').textContent = s.version + (s.confirmed ? '' : ' (on trial)');
-      $('#net').textContent = s.wifi ? s.wifi + ' (' + s.rssi + ' dBm)' : 'not connected';
-      $('#keeprow').hidden = !!s.confirmed;
-      $('#bootnote').textContent = s.confirmed ? '' : 'This firmware is on trial: a restart or power cycle returns to the previous firmware.';
+    const isSse = !!s.stream_active;
+    $('#modepill').textContent = !s.live ? t('badge_demo', 'DEMO') : isSse ? t('badge_sse_live', 'SSE LIVE') : t('badge_http_poll', 'HTTP POLL');
+    $('#modepill').className = 'pill ' + (!s.live ? '' : isSse ? 'sse' : 'poll');
+    const healthy = !s.live || (s.feed_age_s >= 0 && s.feed_age_s <= Math.max(10, (cfg.refresh_s || 5) * 3));
+    $('#dot').className = 'dot ' + (healthy ? 'on' : '');
+    $('#hdrsummary').textContent = s.live ? `${s.aircraft} ${t('st_ac', 'ac')} · ${s.feed_age_s >= 0 ? s.feed_age_s + 's' : '—'} · ${s.fps || 0} fps` : `${t('badge_demo', 'DEMO')} · ${s.fps || 0} fps`;
+    $('#st-ac').textContent = s.aircraft ?? '—';
+    $('#st-age').textContent = s.feed_age_s >= 0 ? s.feed_age_s + ' s' : '—';
+    $('#st-mode').textContent = s.live ? (isSse ? 'SSE' : 'HTTP') : t('badge_demo', 'DEMO');
+    $('#st-mode').className = 'v ' + (isSse ? 'mint' : '');
+    $('#st-ev').textContent = s.feed_events ?? '—';
+    $('#st-fps').textContent = s.fps ?? '—';
+    $('#st-err').textContent = s.feed_errors ?? '0';
+    $('#st-err').className = 'v ' + ((s.feed_errors || 0) > 0 ? 'warn' : '');
+    $('#failhint').textContent = s.fail_code ? `${t('fail_http_prefix', 'Last HTTP/SSE failure:')} ${s.fail_code} (${s.fail_age_s} s)` : '';
+    const ntpMap = {offline: t('ntp_offline', 'Offline'), syncing: t('ntp_syncing', 'Syncing'), synced: t('ntp_synced', 'Synced'), error: t('ntp_error', 'Sync error')};
+    const otaMap = {'not checked': t('ota_not_checked', 'Not checked'), 'up to date': t('ota_up_to_date', 'Up to date'), 'available': t('ota_available', 'Update available'), 'offline': t('ota_offline', 'Offline'), 'error': t('ota_error', 'Check error'), 'invalid': t('ota_invalid', 'Invalid response')};
+    const rp = $('#rotpill');
+    if (rp) {
+      if (!cfg.page_rot_enabled) { rp.textContent = t('badge_disabled', 'Disabled'); rp.className = 'pill'; }
+      else if (s.page_rot_paused) { rp.textContent = t('rot_paused', 'Paused (button)'); rp.className = 'pill poll'; }
+      else { rp.textContent = t('rot_active', 'Rotating'); rp.className = 'pill sse'; }
     }
-    if (s.page) $('#pagenow').textContent = 'showing: ' + s.page + (s.night ? ' · dimmed for the night' : '');
-    if (s.range_km && document.activeElement !== $('[data-k="range_km"]')) $('[data-k="range_km"]').value = String(s.range_km);
-  } catch (e) { $('#status').textContent = 'not reachable'; }
+    if (s.device) {
+      $('#device').hidden = false; $('#simnote').hidden = true;
+      $('#st-ntp').textContent = ntpMap[s.ntp_state] || s.ntp_state || '—';
+      $('#st-ntpl').textContent = s.ntp_last_sync ? new Date(s.ntp_last_sync * 1000).toLocaleTimeString() : '—';
+      $('#st-ntps').textContent = [s.ntp_primary, s.ntp_secondary].filter(Boolean).join(' · ') || '—';
+      if (s.ota_latest || s.ota_check_status) $('#otastat').textContent = s.ota_update_avail ? `${t('ota_available', 'Update available')}: ${s.ota_latest}` : (otaMap[s.ota_check_status] || s.ota_check_status || '');
+      $('#hdrver').textContent = 'v' + s.version + (s.confirmed ? '' : ` • ${t('trial_tag', 'trial')}`);
+      $('#fw').textContent = s.version + (s.confirmed ? '' : ` (${t('trial_tag', 'trial')})`);
+      $('#parts').textContent = `${s.running} · ${s.boot} · ${s.other}`;
+      $('#net').textContent = s.wifi ? `${s.wifi} (${s.rssi} dBm)` : t('wifi_not_connected', 'Not connected');
+      $('#keeprow').hidden = !!s.confirmed;
+      $('#bootnote').textContent = s.confirmed ? '' : `${t('trial_tag', 'trial')}: rollback ${s.boot}`;
+      $('#st-heap').textContent = s.heap ? Math.round(s.heap / 1024) + ' KB' : '—';
+      $('#st-hmin').textContent = s.heap_min ? Math.round(s.heap_min / 1024) + ' KB' : '—';
+      $('#st-psram').textContent = s.psram_free ? (s.psram_free / 1048576).toFixed(2) + ' MB' : '—';
+      $('#st-rssi').textContent = s.rssi ? s.rssi + ' dBm' : '—';
+      $('#st-up').textContent = fmtUp(s.uptime_ms);
+      $('#st-tls').textContent = `${s.links_opened ?? 0} / ${s.links_reused ?? 0}`;
+      $('#st-maperr').textContent = s.map_tile_failures ?? '0';
+      $('#st-look').textContent = s.lookups ?? '0';
+    } else {
+      $('#device').hidden = true; $('#simnote').hidden = false; $('#hdrver').textContent = t('sim_label', 'simulator');
+    }
+    const pageMap = {radar: t('page_radar', 'Radar'), weather: t('page_weather', 'Weather'), board: t('page_board', 'Airport Board'), log: t('page_log', 'Overhead Log')};
+    if (s.page) $('#pagenow').textContent = `${t('showing_label', 'showing')}: ${pageMap[s.page] || s.page}${s.night ? ' · ' + t('night_tag', 'night') : ''}`;
+    if (s.range_km && s.range_km !== cfg.range_km && document.activeElement !== $('#rangenum') && document.activeElement !== $('#rangeslider')) {
+      cfg.range_km = s.range_km; syncRangeUi(s.range_km);
+    }
+  } catch (e) {
+    $('#hdrsummary').textContent = t('no_comm', 'No communication');
+    $('#dot').className = 'dot err';
+  } finally { statusBusy = false; }
 }
-(async () => { await fonts(); await load(); build(); pickSetup(); fill(); status(); setInterval(status, 3000); })();
+function startStatusPolling() { if (statusTimer) clearInterval(statusTimer); statusTimer = setInterval(() => { if (!document.hidden) status(); }, 2000); }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { status(); startStatusPolling(); } else if (statusTimer) { clearInterval(statusTimer); statusTimer = 0; } });
+(async () => {
+  await Promise.all([fonts(), load(true), applyUiLang(pickInitialLang(), true)]);
+  build(); pickSetup(); fill(); status(); startStatusPolling();
+})();
 </script>
 </html>

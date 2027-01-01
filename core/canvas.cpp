@@ -121,12 +121,16 @@ HOT void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha
     const float dx = xb - xa, dy = yb - ya, len = fmaxf(fabsf(dx), fabsf(dy));
     // A long line is noted piece by piece, or a slanting one would claim the whole rectangle it crosses.
     const int n = len < CELL_W ? 1 : len > 2 * SCREEN_W ? 0 : (int)(len / CELL_W) + 1;
+    const float inv_n = n ? 1.0f / (float)n : 0.0f;
+    const float sx = dx * inv_n, sy = dy * inv_n;
     bool nothing = true;
+    float px0 = xa, py0 = ya;
     for (int i = 0; i < n || (n == 0 && i == 0); i++) {
-      float f0 = n ? (float)i / n : 0, f1 = n ? (float)(i + 1) / n : 1;
-      float px0 = xa + dx * f0, px1 = xa + dx * f1, py0 = ya + dy * f0, py1 = ya + dy * f1;
+      const float px1 = (i + 1 >= n) ? xb : (px0 + sx);
+      const float py1 = (i + 1 >= n) ? yb : (py0 + sy);
       if (!skip(clampInt(fminf(px0, px1) - 2, -9, SCREEN_W + 9), clampInt(fminf(py0, py1) - 2, -9, SCREEN_H + 9),
                 clampInt(fmaxf(px0, px1) + 3, -9, SCREEN_W + 9), clampInt(fmaxf(py0, py1) + 3, -9, SCREEN_H + 9), h)) { nothing = false; break; }
+      px0 = px1; py0 = py1;
     }
     if (nothing) return;
   }
@@ -142,7 +146,7 @@ HOT void Canvas::line(float xa, float ya, float xb, float yb, Color c, int alpha
   const int top = y0, end = y0 + rows;
   for (int x = xs; x <= xe; x++, y += grad) {
     if (!(y > -2.0f && y < SCREEN_W + 1.0f)) continue;
-    int yi = (int)floorf(y);
+    int yi = y >= 0.0f ? (int)y : (int)floorf(y);
     if (steep ? x < top || x >= end : yi + 1 < top || yi >= end) continue;
     int a = (int)((y - yi) * 255);
     int a0 = div255((255 - a) * alpha), a1 = div255(a * alpha);
@@ -161,15 +165,22 @@ void Canvas::ring(float cx, float cy, float r, Color c) {
   if (!finite4(cx, cy, r, 0)) return;
   if (skip(clampInt(cx - r - 2, -9, SCREEN_W + 9), clampInt(cy - r - 2, -9, SCREEN_H + 9), clampInt(cx + r + 3, -9, SCREEN_W + 9), clampInt(cy + r + 3, -9, SCREEN_H + 9),
            record ? shape(6, c, 255, cx, cy, r) : 0)) return;
+  const float r_in = r > 1.0f ? r - 1.0f : 0.0f, r_in2 = r_in * r_in, r_out2 = (r + 1.0f) * (r + 1.0f);
   int ya = clampInt(floorf(cy - r - 1), y0, y0 + rows), yb = clampInt(ceilf(cy + r + 1), y0 - 1, y0 + rows - 1);
   for (int y = ya; y <= yb; y++) {
-    float dy = y - cy, h2 = (r + 1) * (r + 1) - dy * dy;
+    const float dy = y - cy, dy2 = dy * dy, h2 = r_out2 - dy2;
     if (h2 < 0) continue;
-    float half = sqrtf(h2);
-    int xa = clampInt(floorf(cx - half), 0, SCREEN_W), xb = clampInt(ceilf(cx + half), -1, SCREEN_W - 1);
+    const float half = sqrtf(h2);
+    const int xa = clampInt(floorf(cx - half), 0, SCREEN_W), xb = clampInt(ceilf(cx + half), -1, SCREEN_W - 1);
+    uint16_t *out = row(y);
     for (int x = xa; x <= xb; x++) {
-      float d = fabsf(sqrtf((x - cx) * (x - cx) + dy * dy) - r);
-      if (d < 1.0f) blend(x, y, c, (int)((1.0f - d) * 255));
+      const float d2 = (x - cx) * (x - cx) + dy2;
+      if (d2 < r_in2 || d2 > r_out2) continue;
+      const float d = fabsf(sqrtf(d2) - r);
+      if (d < 1.0f) {
+        const int a = (int)((1.0f - d) * 255);
+        if (a > 0) out[x] = a >= 255 ? c : mix(out[x], c, a);
+      }
     }
   }
 }
@@ -178,13 +189,23 @@ HOT void Canvas::disc(float cx, float cy, float r, Color c) {
   if (!finite4(cx, cy, r, 0)) return;
   if (skip(clampInt(cx - r - 2, -9, SCREEN_W + 9), clampInt(cy - r - 2, -9, SCREEN_H + 9), clampInt(cx + r + 3, -9, SCREEN_W + 9), clampInt(cy + r + 3, -9, SCREEN_H + 9),
            record ? shape(7, c, 255, cx, cy, r) : 0)) return;
-  int ya = clampInt(floorf(cy - r - 1), y0, y0 + rows), yb = clampInt(ceilf(cy + r + 1), y0 - 1, y0 + rows - 1);
-  int xa = clampInt(floorf(cx - r - 1), 0, SCREEN_W), xb = clampInt(ceilf(cx + r + 1), -1, SCREEN_W - 1);
-  for (int y = ya; y <= yb; y++)
+  const int ya = clampInt(floorf(cy - r - 1), y0, y0 + rows), yb = clampInt(ceilf(cy + r + 1), y0 - 1, y0 + rows - 1);
+  const int xa = clampInt(floorf(cx - r - 1), 0, SCREEN_W), xb = clampInt(ceilf(cx + r + 1), -1, SCREEN_W - 1);
+  const float r_max = r + 0.5f, r_max2 = r_max * r_max;
+  for (int y = ya; y <= yb; y++) {
+    const float dy = y - cy, dy2 = dy * dy;
+    uint16_t *out = row(y);
     for (int x = xa; x <= xb; x++) {
-      float d = r + 0.5f - sqrtf((x - cx) * (x - cx) + (y - cy) * (y - cy));
-      if (d > 0) blend(x, y, c, d >= 1 ? 255 : (int)(d * 255));
+      const float d2 = (x - cx) * (x - cx) + dy2;
+      if (d2 >= r_max2) continue;
+      const float d = r_max - sqrtf(d2);
+      if (d >= 1.0f) out[x] = c;
+      else {
+        const int a = (int)(d * 255);
+        if (a > 0) out[x] = mix(out[x], c, a);
+      }
     }
+  }
 }
 
 void Canvas::triangle(float ax, float ay, float bx, float by, float cx, float cy, Color c) {
@@ -392,8 +413,14 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
     }
     const FaceRuns *fr = glyph_mode ? runsFor(f) : nullptr;
     const bool five = fr && glyph_mode == 2;
-    GlyphInk ink; ink.c = c;                                       // as mix() at a * 17, its own part summed once
-    for (int a = 1; a < 15; a++) ink.r[a] = (c >> 11) * a * 17 + 127, ink.g[a] = ((c >> 5) & 63) * a * 17 + 127, ink.b[a] = (c & 31) * a * 17 + 127;
+    GlyphInk ink;
+    bool ink_ready = false;
+    auto ensureInk = [&]() {
+      if (ink_ready) return;
+      ink_ready = true;
+      ink.c = c;
+      for (int a = 1; a < 15; a++) ink.r[a] = (c >> 11) * a * 17 + 127, ink.g[a] = ((c >> 5) & 63) * a * 17 + 127, ink.b[a] = (c & 31) * a * 17 + 127;
+    };
     uint32_t ink5[16];
     if (five) { const uint32_t fg = (c | (uint32_t)c << 16) & 0x07E0F81Fu; for (int a = 1; a < 15; a++) ink5[a] = fg * A32[a] + 0x02008010u; }   // rounding half a step in each
     const int top = y < y0 ? y0 : y, bottom = y + f->height > y0 + rows ? y0 + rows - 1 : y + f->height - 1;
@@ -403,8 +430,8 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
       if (g.w && gx + g.w > 0 && gx < SCREEN_W && !(plan && !plan->hits(gx, top, gx + g.w - 1, bottom))) {
         if (fr && gx >= 0 && gx + g.w <= SCREEN_W) {               // runs for a whole letter; one the screen edge cuts the old way
           if (five) drawGlyphRuns5(*this, *fr, (int)(&g - f->glyphs), gx, y, c, ink5);
-          else drawGlyphRuns(*this, *fr, (int)(&g - f->glyphs), gx, y, ink);
-        } else drawGlyph(*this, f, g, x, y, ink);
+          else { ensureInk(); drawGlyphRuns(*this, *fr, (int)(&g - f->glyphs), gx, y, ink); }
+        } else { ensureInk(); drawGlyph(*this, f, g, x, y, ink); }
       }
       x += g.advance;
     }
@@ -436,5 +463,260 @@ HOT void Canvas::text(int x, int y, const char *s, int scale, Color c) {
 }
 
 void Canvas::textCentred(int cx, int y, const char *s, int scale, Color c) { text(cx - textWidth(s, scale) / 2, y, s, scale, c); }
+
+static inline int scaledTierFor(int target_h) {
+  return target_h <= 12 ? 1 : target_h <= 19 ? 2 : 3;
+}
+static inline int scaleRound(int v, int num, int den) {
+  return v >= 0 ? (v * num + den / 2) / den : -((-v) * num + den / 2) / den;
+}
+static inline int scaledMetric(int v, int target_h, int base_h) {
+  if (v == 0) return 0;
+  int out = scaleRound(v, target_h, base_h);
+  return out == 0 ? (v > 0 ? 1 : -1) : out;
+}
+static inline int classicCellW(int target_h) { int w = (5 * target_h + 4) / 8; return w < 1 ? 1 : w; }
+static inline int classicGap(int target_h) { int g = (target_h + 4) / 8; return g < 1 ? 1 : g; }
+
+static uint32_t textScaledSum(int x, int y, const char *s, int target_h, Color c) {
+  uint32_t h = mixIn(mixIn(mixIn(mixIn(10, c), (uint32_t)x), (uint32_t)y), (uint32_t)(target_h * 256 + active_font));
+  return mixBytes(h, s, strlen(s));
+}
+
+int Canvas::textScaledWidth(const char *s, int target_h) {
+  if (!s || !*s) return 0;
+  if (target_h < 1) target_h = 1;
+  if (target_h > 96) target_h = 96;
+  const int base = scaledTierFor(target_h);
+  const FontFace *f = faceFor(base);
+  if (!f) {
+    const int base_h = 8 * base;
+    if (target_h == base_h) return textWidth(s, base);
+    const int cw = classicCellW(target_h), gap = classicGap(target_h);
+    return (int)strlen(s) * (cw + gap) - gap;
+  }
+  if (target_h == f->height) return textWidth(s, base);
+  int w = 0;
+  for (; *s; s++) w += scaledMetric(glyphFor(f, (unsigned char)*s).advance, target_h, f->height);
+  return w;
+}
+
+static inline int sampleGlyph4(const FontFace *f, const Glyph &g, int sx, int sy) {
+  if (sx < 0) sx = 0; else if (sx >= g.w) sx = g.w - 1;
+  if (sy < 0) sy = 0; else if (sy >= f->height) sy = f->height - 1;
+  const int stride = (g.w + 1) / 2;
+  const uint8_t b = f->data[g.offset + sy * stride + (sx >> 1)];
+  return (sx & 1) ? (b & 15) : (b >> 4);
+}
+
+void Canvas::textScaled(int x, int y, const char *s, int target_h, Color c) {
+  if (!s || !*s) return;
+  if (target_h < 1) target_h = 1;
+  if (target_h > 96) target_h = 96;
+  const int base = scaledTierFor(target_h);
+  const FontFace *f = faceFor(base);
+  if (f) {
+    const int base_h = f->height;
+    if (target_h == base_h) { text(x, y, s, base, c); return; }
+    if (y + target_h <= y0 || y >= y0 + rows) return;
+    if (record || plan) {
+      int left = x, right = x, pen = x;
+      for (const char *p = s; *p; p++) {
+        const Glyph &g = glyphFor(f, (unsigned char)*p);
+        const int gl = scaledMetric(g.left, target_h, base_h);
+        const int gw = g.w ? (scaleRound(g.w, target_h, base_h) < 1 ? 1 : scaleRound(g.w, target_h, base_h)) : 0;
+        if (pen + gl < left) left = pen + gl;
+        if (pen + gl + gw > right) right = pen + gl + gw;
+        pen += scaledMetric(g.advance, target_h, base_h);
+      }
+      if (skip(left, y, right, y + target_h - 1, record ? textScaledSum(x, y, s, target_h, c) : 0)) return;
+    }
+    const int r0 = y < y0 ? y0 - y : 0;
+    const int r1 = y + target_h > y0 + rows ? y0 + rows - y : target_h;
+    int pen = x;
+    for (; *s; s++) {
+      const Glyph &g = glyphFor(f, (unsigned char)*s);
+      const int gw = g.w ? (scaleRound(g.w, target_h, base_h) < 1 ? 1 : scaleRound(g.w, target_h, base_h)) : 0;
+      const int gx = pen + scaledMetric(g.left, target_h, base_h);
+      pen += scaledMetric(g.advance, target_h, base_h);
+      if (!g.w || !gw || gx + gw <= 0 || gx >= SCREEN_W) continue;
+      const int d0 = gx < 0 ? -gx : 0;
+      const int d1 = gx + gw > SCREEN_W ? SCREEN_W - gx : gw;
+      const int sy_step = (base_h << 8) / target_h;
+      const int sx_step = (g.w << 8) / gw;
+      int sy_fp = sy_step / 2 - 128;
+      sy_fp += r0 * sy_step;
+      for (int dy = r0; dy < r1; dy++, sy_fp += sy_step) {
+        int iy0 = sy_fp < 0 ? 0 : sy_fp >> 8;
+        int fy = sy_fp < 0 ? 0 : sy_fp & 255;
+        if (iy0 >= base_h - 1) { iy0 = base_h - 1; fy = 0; }
+        const int iy1 = fy ? iy0 + 1 : iy0;
+        const uint32_t wy0 = (uint32_t)(256 - fy), wy1 = (uint32_t)fy;
+        uint16_t *out = row(y + dy) + gx;
+        int sx_fp = sx_step / 2 - 128 + d0 * sx_step;
+        for (int dx = d0; dx < d1; dx++, sx_fp += sx_step) {
+          int ix0 = sx_fp < 0 ? 0 : sx_fp >> 8;
+          int fx = sx_fp < 0 ? 0 : sx_fp & 255;
+          if (ix0 >= g.w - 1) { ix0 = g.w - 1; fx = 0; }
+          const int ix1 = fx ? ix0 + 1 : ix0;
+          const int a00 = sampleGlyph4(f, g, ix0, iy0);
+          const int a10 = fx ? sampleGlyph4(f, g, ix1, iy0) : a00;
+          const int a01 = fy ? sampleGlyph4(f, g, ix0, iy1) : a00;
+          const int a11 = (fx && fy) ? sampleGlyph4(f, g, ix1, iy1) : (fx ? a10 : a01);
+          const uint32_t top = (uint32_t)(a00 * (256 - fx) + a10 * fx);
+          const uint32_t bot = (uint32_t)(a01 * (256 - fx) + a11 * fx);
+          const int alpha = (int)(((top * wy0 + bot * wy1) * 17u) >> 16);
+          if (alpha <= 0) continue;
+          out[dx] = alpha >= 255 ? c : mix(out[dx], c, alpha);
+        }
+      }
+    }
+    return;
+  }
+  const int base_h = 8 * base;
+  if (target_h == base_h) { text(x, y, s, base, c); return; }
+  if (y + target_h <= y0 || y >= y0 + rows) return;
+  const int cw = classicCellW(target_h), gap = classicGap(target_h), step = cw + gap;
+  const int total_w = (int)strlen(s) * step - gap;
+  if ((record || plan) && skip(x, y, x + total_w, y + target_h - 1, record ? textScaledSum(x, y, s, target_h, c) : 0)) return;
+  const int r0 = y < y0 ? y0 - y : 0;
+  const int r1 = y + target_h > y0 + rows ? y0 + rows - y : target_h;
+  for (; *s; s++, x += step) {
+    if (x + cw <= 0 || x >= SCREEN_W) continue;
+    const uint8_t *g = FONT5X7 + (uint8_t)*s * 5;
+    for (int dy = r0; dy < r1; dy++) {
+      const int bit = (dy * 8) / target_h;
+      const uint8_t mask = (uint8_t)(1 << bit);
+      if (!((g[0] | g[1] | g[2] | g[3] | g[4]) & mask)) continue;
+      uint16_t *r = row(y + dy);
+      for (int dx = 0; dx < cw; dx++) {
+        const int px = x + dx;
+        if (px < 0 || px >= SCREEN_W) continue;
+        if (g[(dx * 5) / cw] & mask) r[px] = c;
+      }
+    }
+  }
+}
+
+void Canvas::textScaledCentred(int cx, int y, const char *s, int target_h, Color c) {
+  textScaled(cx - textScaledWidth(s, target_h) / 2, y, s, target_h, c);
+}
+
+bool rasterizeTextScaledAlpha(const char *s, int target_h, uint8_t *out, int max_w, int max_h,
+                              int &ox, int &oy, int &w, int &h, int pad) {
+  if (!s || !*s || !out || max_w <= 0 || max_h <= 0) return false;
+  if (target_h < 1) target_h = 1;
+  if (target_h > 96) target_h = 96;
+  if (pad < 0) pad = 0;
+  const int base = scaledTierFor(target_h);
+  const FontFace *f = faceFor(base);
+  if (f) {
+    const int base_h = f->height;
+    const bool native = (target_h == base_h);
+    int left = 0, right = 0, pen = 0;
+    for (const char *p = s; *p; p++) {
+      const Glyph &g = glyphFor(f, (unsigned char)*p);
+      const int gl = native ? g.left : scaledMetric(g.left, target_h, base_h);
+      const int gw = native ? g.w : (g.w ? (scaleRound(g.w, target_h, base_h) < 1 ? 1 : scaleRound(g.w, target_h, base_h)) : 0);
+      if (pen + gl < left) left = pen + gl;
+      if (pen + gl + gw > right) right = pen + gl + gw;
+      pen += native ? g.advance : scaledMetric(g.advance, target_h, base_h);
+    }
+    w = (right - left) + 2 * pad;
+    h = target_h + 2 * pad;
+    ox = left - pad;
+    oy = -pad;
+    if (w <= 0 || h <= 0 || w > max_w || h > max_h) return false;
+    memset(out, 0, (size_t)w * (size_t)h);
+    pen = 0;
+    for (; *s; s++) {
+      const Glyph &g = glyphFor(f, (unsigned char)*s);
+      if (native) {
+        const int gx = pen + g.left - left + pad;
+        pen += g.advance;
+        if (!g.w) continue;
+        for (int dy = 0; dy < base_h; dy++) {
+          uint8_t *dst = out + (dy + pad) * w + gx;
+          for (int dx = 0; dx < g.w; dx++) {
+            const uint8_t a = (uint8_t)(sampleGlyph4(f, g, dx, dy) * 17);
+            if (a > dst[dx]) dst[dx] = a;
+          }
+        }
+      } else {
+        const int gw = g.w ? (scaleRound(g.w, target_h, base_h) < 1 ? 1 : scaleRound(g.w, target_h, base_h)) : 0;
+        const int gx = pen + scaledMetric(g.left, target_h, base_h) - left + pad;
+        pen += scaledMetric(g.advance, target_h, base_h);
+        if (!g.w || !gw) continue;
+        const int sy_step = (base_h << 8) / target_h;
+        const int sx_step = (g.w << 8) / gw;
+        int sy_fp = sy_step / 2 - 128;
+        for (int dy = 0; dy < target_h; dy++, sy_fp += sy_step) {
+          int iy0 = sy_fp < 0 ? 0 : sy_fp >> 8;
+          int fy = sy_fp < 0 ? 0 : sy_fp & 255;
+          if (iy0 >= base_h - 1) { iy0 = base_h - 1; fy = 0; }
+          const int iy1 = fy ? iy0 + 1 : iy0;
+          const uint32_t wy0 = (uint32_t)(256 - fy), wy1 = (uint32_t)fy;
+          uint8_t *dst = out + (dy + pad) * w + gx;
+          int sx_fp = sx_step / 2 - 128;
+          for (int dx = 0; dx < gw; dx++, sx_fp += sx_step) {
+            int ix0 = sx_fp < 0 ? 0 : sx_fp >> 8;
+            int fx = sx_fp < 0 ? 0 : sx_fp & 255;
+            if (ix0 >= g.w - 1) { ix0 = g.w - 1; fx = 0; }
+            const int ix1 = fx ? ix0 + 1 : ix0;
+            const int a00 = sampleGlyph4(f, g, ix0, iy0);
+            const int a10 = fx ? sampleGlyph4(f, g, ix1, iy0) : a00;
+            const int a01 = fy ? sampleGlyph4(f, g, ix0, iy1) : a00;
+            const int a11 = (fx && fy) ? sampleGlyph4(f, g, ix1, iy1) : (fx ? a10 : a01);
+            const uint32_t top = (uint32_t)(a00 * (256 - fx) + a10 * fx);
+            const uint32_t bot = (uint32_t)(a01 * (256 - fx) + a11 * fx);
+            const uint8_t alpha = (uint8_t)(((top * wy0 + bot * wy1) * 17u) >> 16);
+            if (alpha > dst[dx]) dst[dx] = alpha;
+          }
+        }
+      }
+    }
+    return true;
+  }
+  const int base_h = 8 * base;
+  const bool native = (target_h == base_h);
+  const int cw = native ? 5 * base : classicCellW(target_h);
+  const int gap = native ? base : classicGap(target_h);
+  const int step = cw + gap;
+  int total_w = (int)strlen(s) * step - gap;
+  if (total_w < 0) total_w = 0;
+  w = total_w + 2 * pad;
+  h = target_h + 2 * pad;
+  ox = -pad;
+  oy = -pad;
+  if (w <= 0 || h <= 0 || w > max_w || h > max_h) return false;
+  memset(out, 0, (size_t)w * (size_t)h);
+  int x = pad;
+  for (; *s; s++, x += step) {
+    const uint8_t *g = FONT5X7 + (uint8_t)*s * 5;
+    if (native) {
+      for (int bit = 0; bit < 8; bit++) {
+        const uint8_t mask = (uint8_t)(1 << bit);
+        if (!((g[0] | g[1] | g[2] | g[3] | g[4]) & mask)) continue;
+        for (int sy = 0; sy < base; sy++) {
+          uint8_t *dst = out + (bit * base + sy + pad) * w + x;
+          for (int col = 0; col < 5; col++) {
+            if (!(g[col] & mask)) continue;
+            for (int sx = 0; sx < base; sx++) dst[col * base + sx] = 255;
+          }
+        }
+      }
+    } else {
+      for (int dy = 0; dy < target_h; dy++) {
+        const int bit = (dy * 8) / target_h;
+        const uint8_t mask = (uint8_t)(1 << bit);
+        if (!((g[0] | g[1] | g[2] | g[3] | g[4]) & mask)) continue;
+        uint8_t *dst = out + (dy + pad) * w + x;
+        for (int dx = 0; dx < cw; dx++)
+          if (g[(dx * 5) / cw] & mask) dst[dx] = 255;
+      }
+    }
+  }
+  return true;
+}
 
 }  // namespace rm

@@ -77,11 +77,15 @@ const char *typeShown(const Settings &s, const char *code) {
 }
 
 void levelText(const Settings &s, int alt_ft, char *out, size_t n) {
-  if (s.metric) snprintf(out, n, "%dm", altitudeMeters(alt_ft));
+  AltUnit u = effAltUnit(s);
+  if (u == AltUnit::M) snprintf(out, n, "%dm", altitudeMeters(alt_ft));
+  else if (u == AltUnit::Ft && !s.metric && s.units_split) snprintf(out, n, "%dft", alt_ft);
   else snprintf(out, n, "FL%03d", alt_ft / 100);
 }
 void speedText(const Settings &s, float speed_kt, char *out, size_t n) {
-  if (s.metric) snprintf(out, n, "%dkm/h", speedKmh(speed_kt));
+  SpeedUnit u = effSpeedUnit(s);
+  if (u == SpeedUnit::Kmh) snprintf(out, n, "%dkm/h", speedKmh(speed_kt));
+  else if (u == SpeedUnit::Mph) snprintf(out, n, "%dmph", speedMph(speed_kt));
   else snprintf(out, n, "%dkt", (int)speed_kt);
 }
 

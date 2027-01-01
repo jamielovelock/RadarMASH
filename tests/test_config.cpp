@@ -1,6 +1,7 @@
 // RadarMASH - open firmware for the GeekMagic Radar 360.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../core/config.h"
+#include "../core/control.h"
 #include "../core/json.h"
 #include "test.h"
 #include <stdio.h>
@@ -55,7 +56,8 @@ TEST(config_changes_only_what_is_sent) {
 TEST(config_clamps_and_ignores_nonsense) {
   Config c;
   CHECK(load(c, "{\"brightness\":0,\"refresh_s\":0,\"max_aircraft\":9999,\"map_brightness\":-5,\"map_style\":7,\"range_km\":1e9}"));
-  CHECK(c.brightness == 1 && c.refresh_s == 2 && c.set.max_aircraft == MAX_AIRCRAFT && c.set.map_brightness == 0);
+  CHECK(c.brightness == 0 && c.refresh_s == 1 && c.set.max_aircraft == MAX_AIRCRAFT && c.set.map_brightness == 0);
+  CHECK(load(c, "{\"brightness\":-5}") && c.brightness == 0);
   CHECK((int)c.set.map_style == (int)MapStyle::Count - 1 && c.range_km == 400);
   Config d;
   CHECK(load(d, "{\"brightness\":\"bright\",\"sweep\":1,\"refresh_s\":null,\"live\":\"yes\",\"range_km\":[40]}"));   // wrong types: left alone
@@ -88,6 +90,63 @@ TEST(config_only_accepts_real_web_addresses) {
   CHECK(load(c, "{\"map_url\":\"http://tiles.local/{z}/{x}/{y}.png\",\"map_credit\":\"A very long credit line that will not fit\"}"));
   CHECK(strcmp(c.map_url, "http://tiles.local/{z}/{x}/{y}.png") == 0);
   CHECK(strlen(c.map_credit) == sizeof c.map_credit - 1);
+  CHECK(load(c, "{\"feed_url\":\"http://192.0.2.10:8080/v2/stream/{lat}/{lon}/{nm}\",\"refresh_s\":1}"));
+  CHECK(strcmp(c.feed_url, "http://192.0.2.10:8080/v2/stream/{lat}/{lon}/{nm}") == 0 && c.refresh_s == 1);
+  CHECK(load(c, "{\"feed_url\":\"http://192.0.2.10:8080/v2/point/{lat}/{lon}/{nm}\"}"));
+  CHECK(strcmp(c.feed_url, "http://192.0.2.10:8080/v2/point/{lat}/{lon}/{nm}") == 0);
+  CHECK(strcmp(c.feed_proto, "auto") == 0);
+  CHECK(load(c, "{\"feed_proto\":\"sse\"}") && strcmp(c.feed_proto, "sse") == 0);
+  CHECK(load(c, "{\"feed_proto\":\"ws\"}") && strcmp(c.feed_proto, "sse") == 0);   // unsupported protocol ignored
+  CHECK(load(c, "{\"feed_proto\":\"http\"}") && strcmp(c.feed_proto, "http") == 0);
+  // Feed/map API tokens: saved to disk JSON, never leaked to web-page JSON, spaces/newlines rejected.
+  CHECK(load(c, "{\"feed_auth\":\"x-api-key\",\"feed_key\":\"abc-123_XYZ\",\"map_key\":\"tok.999\"}"));
+  CHECK(strcmp(c.feed_auth, "x-api-key") == 0 && strcmp(c.feed_key, "abc-123_XYZ") == 0 && strcmp(c.map_key, "tok.999") == 0);
+  CHECK(load(c, "{\"feed_auth\":\"bad\",\"feed_key\":\"has space\",\"map_key\":\"bad\\nkey\"}"));
+  CHECK(strcmp(c.feed_auth, "x-api-key") == 0 && strcmp(c.feed_key, "abc-123_XYZ") == 0 && strcmp(c.map_key, "tok.999") == 0);
+  char web[CONFIG_JSON_MAX], disk[CONFIG_JSON_MAX];
+  CHECK(configToJson(c, web, sizeof web, false) > 0 && configToJson(c, disk, sizeof disk, true) > 0);
+  CHECK(strstr(web, "abc-123_XYZ") == nullptr && strstr(web, "tok.999") == nullptr);
+  CHECK(strstr(web, "\"feed_key_set\":true") != nullptr && strstr(web, "\"map_key_set\":true") != nullptr);
+  CHECK(strstr(disk, "\"feed_key\":\"abc-123_XYZ\"") != nullptr && strstr(disk, "\"map_key\":\"tok.999\"") != nullptr);
+  CHECK(load(c, "{\"clock_size\":3,\"clock_x\":90,\"clock_y\":24,\"clock_style\":2,\"clock_color\":\"#ffaa00\",\"clock_bg_color\":\"#112233\"}"));
+  CHECK(c.set.clocks[0].size == 24 && c.set.clocks[0].x == 90 && c.set.clocks[0].y == 24 && c.set.clocks[0].style == 2);
+  CHECK(c.set.clocks[0].color == 0xFFAA00u && c.set.clocks[0].bg_color == 0x112233u);
+  CHECK(load(c, "{\"clock_size\":1}") && c.set.clocks[0].size == 10);
+  CHECK(load(c, "{\"clock_size\":2}") && c.set.clocks[0].size == 16);
+  CHECK(load(c, "{\"clock_size\":28}") && c.set.clocks[0].size == 28);
+  CHECK(load(c, "{\"clock_size\":99,\"clock_x\":999,\"clock_y\":-5,\"clock_style\":7,\"clock_color\":\"nothex\"}"));
+  CHECK(c.set.clocks[0].size == 40 && c.set.clocks[0].x == 359 && c.set.clocks[0].y == 0 && c.set.clocks[0].style == 2 && c.set.clocks[0].color == 0xFFAA00u);
+  CHECK(load(c, "{\"clock_size\":0}") && c.set.clocks[0].size == 10);
+  CHECK(dump(c).find("\"clock_color\":\"#ffaa00\"") != std::string::npos);
+  // Independent per-page clocks (radar, weather, board, log) + lang + card_avoid_clock.
+  Config p;
+  CHECK(p.set.lang == Lang::PtBr && p.set.card_avoid_clock);
+  CHECK(load(p, "{\"lang\":\"es\",\"card_avoid_clock\":false,\"clocks\":[{\"enabled\":true,\"size\":18,\"x\":180,\"y\":310,\"style\":0,\"color\":\"#8cffbe\",\"bg_color\":\"#000e08\"},{\"enabled\":false,\"size\":22,\"x\":120,\"y\":40,\"style\":1,\"color\":\"#ffffff\",\"bg_color\":\"#000000\"},{\"enabled\":true,\"size\":14,\"x\":220,\"y\":300,\"style\":2,\"color\":\"#ffaa00\",\"bg_color\":\"#111111\"},{\"enabled\":true,\"size\":30,\"x\":180,\"y\":180,\"style\":0,\"color\":\"#00ff00\",\"bg_color\":\"#002200\"}]}"));
+  CHECK(p.set.lang == Lang::Es && !p.set.card_avoid_clock);
+  CHECK(p.set.clocks[0].size == 18 && !p.set.clocks[1].enabled && p.set.clocks[1].size == 22 && p.set.clocks[2].style == 2 && p.set.clocks[3].size == 30);
+  std::string pj = dump(p);
+  Config p2;
+  CHECK(configFromJson(pj.data(), pj.size(), p2));
+  CHECK(p2.set.lang == Lang::Es && !p2.set.card_avoid_clock && !p2.set.clocks[1].enabled && p2.set.clocks[3].size == 30);
+  // Legacy v1 saved file (no "clocks" array) migrates flat clock settings across all 4 pages.
+  Config leg;
+  CHECK(load(leg, "{\"v\":1,\"clock\":true,\"clock_size\":3,\"clock_x\":150,\"clock_y\":50,\"clock_style\":2,\"clock_color\":\"#ff00ff\",\"clock_bg_color\":\"#010203\"}"));
+  for (int i = 0; i < CLOCK_PAGES; i++)
+    CHECK(leg.set.clocks[i].size == 24 && leg.set.clocks[i].x == 150 && leg.set.clocks[i].y == 50 && leg.set.clocks[i].style == 2 && leg.set.clocks[i].color == 0xFF00FFu);
+  // Language aliases and invalid values.
+  CHECK(load(leg, "{\"lang\":\"en-US\"}") && leg.set.lang == Lang::En);
+  CHECK(load(leg, "{\"lang\":\"pt_BR\"}") && leg.set.lang == Lang::PtBr);
+  CHECK(load(leg, "{\"lang\":\"xx-YY\"}") && leg.set.lang == Lang::PtBr);
+  CHECK(load(c, "{\"feed_key\":\"\",\"map_key\":\"\"}") && c.feed_key[0] == 0 && c.map_key[0] == 0);
+  // Independent units survive round-trip and override legacy preset cleanly.
+  Config u;
+  CHECK(load(u, "{\"temp_unit\":0,\"wind_unit\":2,\"dist_unit\":1}"));
+  CHECK(u.set.units_split && u.set.temp_unit == TempUnit::C && u.set.wind_unit == WindUnit::Knots && u.set.dist_unit == DistUnit::Mi);
+  CHECK(useMiles(u.set));
+  std::string uj = dump(u);
+  Config u2;
+  CHECK(configFromJson(uj.data(), uj.size(), u2));
+  CHECK(u2.set.units_split && u2.set.temp_unit == TempUnit::C && u2.set.wind_unit == WindUnit::Knots && u2.set.dist_unit == DistUnit::Mi);
 }
 
 TEST(config_sweep_speed_and_map_detail) {
@@ -171,4 +230,98 @@ TEST(network_names_are_escaped_for_json) {
   jsonEscape("\"\"\"\"\"\"", tiny, sizeof tiny);
   CHECK(strlen(tiny) < sizeof tiny && strlen(tiny) % 2 == 0);    // never cut in the middle of an escape
   CHECK(jsonEscape("x", out, 0) == 0);
+}
+
+TEST(v060_config_defaults_and_roundtrip) {
+  Config c;
+  // Critical safety defaults: pool.ntp.org default, Open-Meteo default, auto-update OFF by default.
+  CHECK(strcmp(c.ntp_primary, "pool.ntp.org") == 0);
+  CHECK(strcmp(c.ntp_secondary, "time.cloudflare.com") == 0);
+  CHECK(strcmp(c.weather_format, "open-meteo") == 0);
+  CHECK(strstr(c.weather_url, "open-meteo.com") != nullptr);
+  CHECK(c.ota_auto_check == false);
+  CHECK(strcmp(c.hostname, "radarmash") == 0);
+  CHECK(strcmp(c.set.card_fields, "1347") == 0);
+
+  const char *j =
+      "{\"brightness\":0,\"time_12h\":true,\"dst_offset\":true,\"show_vectors\":true,"
+      "\"compact_card\":true,\"card_auto\":true,\"card_opacity\":60,\"card_seconds\":12,\"card_pause_s\":45,"
+      "\"card_fields\":\"12299984756\",\"wx_mask\":1023,\"alert_mask\":71,\"alert_seconds\":20,"
+      "\"start_page\":1,\"map_zoom_manual\":10,\"map_schedule\":2,\"map_bright_min\":420,\"map_dark_min\":1140,"
+      "\"credit_opacity\":40,\"hud_opacity\":80,\"label_limit\":5,"
+      "\"min_alt_ft\":2000,\"max_alt_ft\":35000,\"alt_geom\":true,"
+      "\"ntp_primary\":\"time1.google.com\",\"ntp_secondary\":\"time2.google.com\","
+      "\"hostname\":\"My_Radar-01!\",\"ota_auto_check\":false,"
+      "\"weather_format\":\"openweather\",\"weather_auth\":\"query\",\"weather_key\":\"secretwx123\","
+      "\"wx_follow_home\":false,\"wx_lat\":51.5,\"wx_lon\":-0.1,\"rain_layer\":true,\"rain_opacity\":70,"
+      "\"wind_unit\":3,\"dist_unit\":2,\"precip_unit\":1,\"alt_unit\":2,\"speed_unit\":2,"
+      "\"watchlist\":\"baw123, 4ca123\"}";
+  CHECK(configFromJson(j, strlen(j), c));
+  CHECK(c.brightness == 0 && c.set.time_12h && c.dst_offset && c.set.show_vectors);
+  CHECK(c.set.compact_card && c.set.card_auto && c.set.card_opacity == 60 && c.set.card_seconds == 12 && c.set.card_pause_s == 45);
+  CHECK(strcmp(c.set.card_fields, "129847") == 0);   // deduplicated, capped at 6
+  CHECK(c.set.wx_mask == 1023 && c.set.alert_mask == 71 && c.set.alert_seconds == 20 && c.set.start_page == 1);
+  CHECK(c.set.map_zoom_manual == 10 && c.set.map_schedule == 2 && c.set.map_bright_min == 420 && c.set.map_dark_min == 1140);
+  CHECK(c.set.credit_opacity == 40 && c.set.hud_opacity == 80 && c.set.label_limit == 5);
+  CHECK(c.set.min_alt_ft == 2000 && c.set.max_alt_ft == 35000 && c.set.alt_geom);
+  CHECK(strcmp(c.ntp_primary, "time1.google.com") == 0 && strcmp(c.ntp_secondary, "time2.google.com") == 0);
+  CHECK(strcmp(c.hostname, "myradar-01") == 0);
+  CHECK(strcmp(c.weather_format, "openweather") == 0 && strcmp(c.weather_auth, "query") == 0 && strcmp(c.weather_key, "secretwx123") == 0);
+  CHECK(!c.wx_follow_home && c.rain_layer && c.rain_opacity == 70);
+  CHECK(c.set.wind_unit == WindUnit::Ms && c.set.dist_unit == DistUnit::Nm && c.set.precip_unit == PrecipUnit::In);
+  CHECK(c.set.alt_unit == AltUnit::Fl && c.set.speed_unit == SpeedUnit::Mph);
+  CHECK(strcmp(c.watchlist, "BAW123,4CA123") == 0);
+
+  // Reject bad NTP hosts containing schemes/ports/spaces.
+  const char *bad_ntp = "{\"ntp_primary\":\"https://evil.com:123\",\"ntp_secondary\":\"bad host\"}";
+  CHECK(configFromJson(bad_ntp, strlen(bad_ntp), c));
+  CHECK(strcmp(c.ntp_primary, "time1.google.com") == 0 && strcmp(c.ntp_secondary, "time2.google.com") == 0);
+
+  // Weather key must NEVER appear in web JSON, only weather_key_set:true.
+  char web_buf[CONFIG_JSON_MAX], save_buf[CONFIG_JSON_MAX];
+  CHECK(configToJson(c, web_buf, sizeof web_buf, false) > 0);
+  CHECK(strstr(web_buf, "secretwx123") == nullptr && strstr(web_buf, "\"weather_key_set\":true") != nullptr);
+  CHECK(configToJson(c, save_buf, sizeof save_buf, true) > 0);
+  CHECK(strstr(save_buf, "\"weather_key\":\"secretwx123\"") != nullptr);
+}
+
+TEST(v070_logo_bg_default_github_and_per_page_rotation) {
+  Config c;
+  // Default logo URL is empty (user chooses a provider such as sexym0nk3y/airline-logos).
+  CHECK(strcmp(c.logo_url, "") == 0);
+  CHECK(c.set.logo_bg_style == 0 && c.set.logo_bg_color == 0xF0F4F2);
+  CHECK(!c.set.page_rot_enabled && c.set.page_rot_mask == 0x0F);
+  CHECK(c.set.page_dwell_s[0] == 60 && c.set.page_dwell_s[1] == 10 && c.set.page_dwell_s[2] == 10 && c.set.page_dwell_s[3] == 10);
+
+  const char *j = "{\"logo_bg_style\":1,\"logo_bg_color\":\"#112233\",\"page_rot_enabled\":true,\"page_rot_mask\":3,\"page_dwell_s\":[60,5,0,360000]}";
+  CHECK(configFromJson(j, strlen(j), c));
+  CHECK(c.set.logo_bg_style == 1 && c.set.logo_bg_color == 0x112233);
+  CHECK(c.set.page_rot_enabled && c.set.page_rot_mask == 3);
+  CHECK(c.set.page_dwell_s[0] == 60 && c.set.page_dwell_s[1] == 5 && c.set.page_dwell_s[2] == 0 && c.set.page_dwell_s[3] == 360000);
+
+  // Per-page rotation: Radar 60s -> Weather 5s -> Radar 60s; button pauses for 1 min; returning to Radar resumes cleanly.
+  Radar r; Watch w;
+  r.set = c.set; r.page = 0; r.page_sec_ms = 1000; r.page_elapsed_s = 0;
+  pageTick(r, w, 0, 60000);
+  CHECK(r.page == 0 && r.page_elapsed_s == 1);      // diff > 5000ms advances safely by 1s without stalling
+  for (int i = 1; i < 60; i++) pageTick(r, w, 0, 60000 + (uint32_t)i * 1000u);
+  CHECK(r.page == (uint8_t)Page::Weather && r.page_elapsed_s == 0);
+  for (int i = 1; i <= 5; i++) pageTick(r, w, 0, 119000 + (uint32_t)i * 1000u);
+  CHECK(r.page == (uint8_t)Page::Radar && r.page_elapsed_s == 0);
+
+  // Double-press to Weather pauses rotation for 60s.
+  doPress(Press::Double, r, w, 200000);
+  CHECK(r.page == (uint8_t)Page::Weather && r.rot_btn_paused);
+  pageTick(r, w, 0, 230000);
+  CHECK(r.page == (uint8_t)Page::Weather && r.rot_btn_paused);
+  // Short-press on Weather returns to Radar and immediately clears the pause and resets loop.
+  doPress(Press::Short, r, w, 235000);
+  CHECK(r.page == (uint8_t)Page::Radar && !r.rot_btn_paused && r.page_elapsed_s == 0);
+  // Button press on Radar pauses rotation until 1 minute idle.
+  doPress(Press::Short, r, w, 240000);
+  CHECK(r.rot_btn_paused);
+  pageTick(r, w, 0, 299999);
+  CHECK(r.rot_btn_paused);
+  pageTick(r, w, 0, 300000);
+  CHECK(!r.rot_btn_paused && r.page_elapsed_s == 0);
 }

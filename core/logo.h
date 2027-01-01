@@ -14,6 +14,7 @@ constexpr int LOGO_SIZE = 40;             // logos are kept as LOGO_SIZE x LOGO_
 struct Logo {
   uint16_t px[LOGO_SIZE * LOGO_SIZE];     // colour, RGB565
   uint8_t alpha[LOGO_SIZE * LOGO_SIZE];   // how solid each pixel is, 0 (clear) to 255
+  uint32_t hash = 0;                      // precomputed checksum for CellPlan (0 = compute lazily)
 };
 
 // Supplied by the simulator and the device. Must answer at once: the logo if it is already loaded, otherwise nullptr

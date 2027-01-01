@@ -3,6 +3,7 @@
 #include "radar.h"
 #include "alert.h"
 #include "pages.h"
+#include "qr.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +24,7 @@ static const uint32_t CYCLE_MS = 5000;
 static const Color COL_RING = rgb(0, 120, 60), COL_TEXT_DIM = rgb(0, 150, 80), COL_SWEEP = rgb(140, 255, 190);
 static const Color COL_BLIP = rgb(255, 190, 60), COL_MIL = rgb(255, 110, 90), COL_LABEL = rgb(230, 230, 230), COL_SEL = rgb(255, 240, 80);
 static const Color COL_CARD = rgb(0, 14, 8), COL_ROUTE = rgb(120, 220, 255), COL_EMERG = rgb(255, 50, 40);
+static const int LOGO_PANE_W = LOGO_SIZE + 6;                        // left soft-light emblem compartment inside tag card
 
 // atan2 accurate to about 0.01 rad; plenty for a sweep trail and much cheaper than the library call per pixel
 static inline float fastAtan2(float y, float x) {
@@ -36,6 +38,10 @@ static inline float fastAtan2(float y, float x) {
   return y < 0 ? -r : r;
 }
 
+const char *langCode(Lang l) {
+  return l == Lang::En ? "en" : l == Lang::Es ? "es" : "pt-BR";
+}
+
 const Toggle TOGGLES[] = {
   {"sweep", "Sweep", &Settings::sweep}, {"rings", "Range rings", &Settings::rings}, {"labels", "Callsigns", &Settings::labels},
   {"altitude", "Altitude", &Settings::altitude}, {"trails", "Trails", &Settings::trails}, {"fade", "Fade after sweep", &Settings::fade},
@@ -43,11 +49,15 @@ const Toggle TOGGLES[] = {
   {"tag", "Tag box", &Settings::tag}, {"tag_route", "Tag: route", &Settings::tag_route}, {"tag_type", "Tag: type", &Settings::tag_type}, {"type_names", "Type in words", &Settings::type_names},
   {"tag_level", "Tag: level", &Settings::tag_level}, {"tag_speed", "Tag: speed", &Settings::tag_speed},
   {"metric", "Metres and km/h", &Settings::metric},
-  {"card", "Large card", &Settings::card}, {"map", "Map", &Settings::map}, {"declutter", "Avoid overlapping labels", &Settings::declutter},
-  {"logos", "Airline logos", &Settings::logos}, {"clock", "Clock", &Settings::clock}, {"alerts", "Emergency alerts", &Settings::alerts},
+  {"card", "Large card", &Settings::card}, {"card_avoid_clock", "Card avoids clock", &Settings::card_avoid_clock},
+  {"map", "Map", &Settings::map}, {"declutter", "Avoid overlapping labels", &Settings::declutter},
+  {"logos", "Airline logos", &Settings::logos}, {"alerts", "Emergency alerts", &Settings::alerts},
   {"visitors", "Unusual visitor notice", &Settings::visitors}, {"visitor_heli", "Notice helicopters too", &Settings::visitor_heli},
   {"auto_range", "Range follows nearest", &Settings::auto_range}, {"page_weather", "Weather page", &Settings::page_weather},
   {"page_board", "Airport board page", &Settings::page_board}, {"page_log", "Overhead log page", &Settings::page_log},
+  {"time_12h", "12-hour clock", &Settings::time_12h}, {"show_vectors", "Heading vectors", &Settings::show_vectors},
+  {"compact_card", "Compact card", &Settings::compact_card}, {"card_auto", "Auto-show card", &Settings::card_auto},
+  {"alt_geom", "Geometric altitude", &Settings::alt_geom}, {"page_rot_enabled", "Page auto-rotation", &Settings::page_rot_enabled},
 };
 const int TOGGLE_COUNT = (int)(sizeof TOGGLES / sizeof TOGGLES[0]);
 
@@ -73,21 +83,37 @@ void Radar::update(Aircraft *fresh, int n, uint32_t t) {
   char sel_hex[sizeof ac[0].hex] = "";
   if (selected >= 0 && selected < count) memcpy(sel_hex, ac[selected].hex, sizeof sel_hex);
   const double kx = 111.32 * cos(home_lat * 3.14159265358979 / 180.0);
+  int out_n = 0;
+  const bool alt_filter = set.min_alt_ft > 0 || set.max_alt_ft < 60000;
   for (int i = 0; i < n; i++) {
     Aircraft &f = fresh[i];
+    if (alt_filter && !f.on_ground && !isEmergencySquawk(f.squawk) &&
+        ((uint32_t)f.alt_ft < set.min_alt_ft || (uint32_t)f.alt_ft > set.max_alt_ft)) continue;
     f.live = true; f.fix_lat = f.lat; f.fix_lon = f.lon; f.fix_ms = t;
     f.trail_len = 0;
     const Aircraft *old = nullptr;
     for (int k = 0; k < count && f.hex[0]; k++)
       if (strcmp(ac[k].hex, f.hex) == 0) { old = &ac[k]; break; }
-    if (!old) continue;
+    if (!old) { fresh[out_n++] = f; continue; }
     f.label_slot = old->label_slot;                                  // its label stays where it was
+    if (!f.reg[0]) memcpy(f.reg, old->reg, sizeof f.reg);
     if (!f.airline_icao[0]) memcpy(f.airline_icao, old->airline_icao, sizeof f.airline_icao);
     if (!f.airline[0]) memcpy(f.airline, old->airline, sizeof f.airline);
     if (!f.origin[0]) { memcpy(f.origin, old->origin, sizeof f.origin); memcpy(f.dest, old->dest, sizeof f.dest); }
-    // the previous report becomes the newest trail point, unless the aircraft has barely moved
+    // Record trail points spaced proportionally to scope range so fast SSE 1s streams produce smooth fading tails
+    // instead of 16 overlapping points piled into a few bright pixels, and slow aircraft still leave a trail.
+    const float min_step = fmaxf(0.4f, range_km / 80.0f);
     double e = (f.lon - old->fix_lon) * kx, nn = (f.lat - old->fix_lat) * 110.57;
-    bool moved = old->live && e * e + nn * nn > 0.15 * 0.15;
+    double d_fix2 = e * e + nn * nn;
+    bool moved = false;
+    if (old->live && d_fix2 > 0.02 * 0.02) {
+      if (old->trail_len == 0) {
+        moved = true;
+      } else {
+        double te = (f.lon - old->trail_lon[0]) * kx, tn = (f.lat - old->trail_lat[0]) * 110.57;
+        moved = te * te + tn * tn >= (double)min_step * (double)min_step;
+      }
+    }
     int keep = old->trail_len;
     if (moved) {
       f.trail_lat[0] = (float)old->fix_lat; f.trail_lon[0] = (float)old->fix_lon;
@@ -95,7 +121,9 @@ void Radar::update(Aircraft *fresh, int n, uint32_t t) {
     }
     for (int k = 0; k < keep; k++) { f.trail_lat[k + (moved ? 1 : 0)] = old->trail_lat[k]; f.trail_lon[k + (moved ? 1 : 0)] = old->trail_lon[k]; }
     f.trail_len = keep + (moved ? 1 : 0);
+    fresh[out_n++] = f;
   }
+  n = out_n;
   for (int i = 0; i < n; i++) ac[i] = fresh[i];
   count = n;
   selected = -1;
@@ -500,12 +528,19 @@ HOT static void drawTris(Canvas &c, const Tri *t, int n, float x, float y, float
   const uint8_t *px = icon_px + (m - icon_masks) * ICON_BYTES;
   int reach = (int)(size * 1.25f) + 2;                    // no silhouette has a point further out than this
   if (reach > ICON / 2) reach = ICON / 2;
-  for (int my = ICON / 2 - reach; my < ICON / 2 + reach; my++) {
-    int py = iy + my;
-    if (!c.hasRow(py)) continue;
+  const int lo = ICON / 2 - reach, hi = ICON / 2 + reach;
+  const int my0 = (iy + lo < c.y0) ? (c.y0 - iy) : lo;
+  const int my1 = (iy + hi > c.y0 + c.rows) ? (c.y0 + c.rows - iy) : hi;
+  const int mx0 = (ix + lo < 0) ? -ix : lo;
+  const int mx1 = (ix + hi > SCREEN_W) ? (SCREEN_W - ix) : hi;
+  for (int my = my0; my < my1; my++) {
+    uint16_t *out = c.row(iy + my) + ix;
     const uint8_t *a = px + my * ICON;
-    for (int mx = ICON / 2 - reach; mx < ICON / 2 + reach; mx++)
-      if (a[mx]) c.blend(ix + mx, py, col, a[mx]);
+    for (int mx = mx0; mx < mx1; mx++) {
+      const int av = a[mx];
+      if (!av) continue;
+      out[mx] = av >= 255 ? col : mix(out[mx], col, av);
+    }
   }
 }
 #define TRIS(s) s, (int)(sizeof(s) / sizeof(s[0]))
@@ -529,9 +564,13 @@ static void drawIcon(Canvas &c, Shape shape, float x, float y, float track_deg, 
 
 static void drawTrail(Canvas &c, const Blip &b) {
   float px = b.x, py = b.y;
+  const bool check_y = !c.record;
+  const float y_lo_lim = (float)(c.y0 - 2), y_hi_lim = (float)(c.y0 + c.rows + 1);
   for (int i = 0; i < b.trail_n; i++) {
-    c.line(px, py, b.trail_x[i], b.trail_y[i], b.col, 200 - i * 190 / TRAIL_POINTS);   // fades with age
-    px = b.trail_x[i]; py = b.trail_y[i];
+    const float tx = b.trail_x[i], ty = b.trail_y[i];
+    if (!check_y || !((py < ty ? ty : py) < y_lo_lim || (py < ty ? py : ty) > y_hi_lim))
+      c.line(px, py, tx, ty, b.col, 200 - i * 190 / TRAIL_POINTS);   // fades with age
+    px = tx; py = ty;
   }
 }
 
@@ -562,14 +601,51 @@ static void tagText(const Settings &set, const Aircraft &a, char *route, size_t 
 }
 
 struct Box { int x0, y0, x1, y1; };                                  // x1 and y1 are one past the last pixel
-// Where the clock and the alert notice sit: both centred, the clock low and the notice high.
-static const int CLOCK_Y = 312, CLOCK_X0 = 146, ALERT_Y = 30, ALERT_X0 = 82, ALERT_H = 38;
+// Where the alert notice sits (centred, high). The clock position and style come from Settings.
+static const int ALERT_Y = 30, ALERT_X0 = 82, ALERT_H = 38;
+static inline Color rgb24(uint32_t c) { return rgb((int)((c >> 16) & 0xFF), (int)((c >> 8) & 0xFF), (int)(c & 0xFF)); }
+static inline int clockSizeOf(const ClockCfg &ck) { return ck.size < 10 ? 10 : ck.size > 40 ? 40 : (int)ck.size; }
+static inline int clampInt(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static Box clockBox(const ClockCfg &ck, bool utc, bool time_12h = false) {
+  const int sz = clockSizeOf(ck), cx = clampInt(ck.x, 0, SCREEN_W - 1), cy = clampInt(ck.y, 0, SCREEN_H - 1);
+  (void)time_12h;
+  const char *sample = utc ? "00:00Z" : "00:00";
+  const int w = Canvas::textScaledWidth(sample, sz), h = sz;
+  const int pad = ck.style == 0 ? 4 : ck.style == 2 ? 1 : 0;
+  return Box{cx - w / 2 - pad, cy, cx + (w + 1) / 2 + pad, cy + h + (ck.style == 0 ? 4 : ck.style == 2 ? 2 : 0)};
+}
+static void tagMetrics(const Settings &set, const Aircraft &a, const Logo *logo, int &w, int &h, int &text_h, char *route, size_t rn, char *data, size_t dn) {
+  tagText(set, a, route, rn, data, dn);
+  const int line = lineHeight(2) + 3, small = lineHeight(1) + 3;
+  int tw = Canvas::textWidth(a.callsign, 2);
+  text_h = line - 3;
+  if (route[0]) { int rw = Canvas::textWidth(route, 2); if (rw > tw) tw = rw; text_h += line; }
+  if (data[0]) { int dw = Canvas::textWidth(data, 1); if (dw > tw) tw = dw; text_h += small; }
+  h = text_h + 10;
+  if (logo) {
+    w = 1 + LOGO_PANE_W + 1 + 6 + tw + 6 + 1;
+    if (h < LOGO_SIZE + 10) h = LOGO_SIZE + 10;
+  } else {
+    w = tw + 14;
+  }
+}
 static inline int overlap(const Box &a, const Box &b) {
   int w = (a.x1 < b.x1 ? a.x1 : b.x1) - (a.x0 > b.x0 ? a.x0 : b.x0), h = (a.y1 < b.y1 ? a.y1 : b.y1) - (a.y0 > b.y0 ? a.y0 : b.y0);
   return w > 0 && h > 0 ? w * h : 0;
 }
 static inline bool boxInScope(const Box &b, float margin) {
-  return inScope(b.x0, b.y0, margin) && inScope(b.x1, b.y0, margin) && inScope(b.x0, b.y1, margin) && inScope(b.x1, b.y1, margin);
+  const float ax = fabsf(b.x0 - CENTRE), bx = fabsf(b.x1 - CENTRE);
+  const float ay = fabsf(b.y0 - CENTRE), by = fabsf(b.y1 - CENTRE);
+  const float dx = ax > bx ? ax : bx, dy = ay > by ? ay : by;
+  const float r = RADAR_RADIUS - margin;
+  return dx * dx + dy * dy <= r * r;
+}
+static inline uint16_t bandMask(int y0, int y1) {
+  int b0 = y0 < 0 ? 0 : y0 / CELL_H;
+  int b1 = y1 < 0 ? 0 : y1 / CELL_H;
+  if (b0 >= CELLS_Y) return 0;
+  if (b1 >= CELLS_Y) b1 = CELLS_Y - 1;
+  return (uint16_t)(((2u << b1) - (1u << b0)) & 0xFFFFu);
 }
 
 // Decide where the tag box and every label go. Done once per frame, however many strips the frame is drawn in.
@@ -580,52 +656,128 @@ void Radar::layoutLabels() const {
   uint32_t key = 2166136261u;
   auto mixin = [&key](uint32_t v) { key = (key ^ v) * 16777619u; };
   mixin(now_ms); mixin((uint32_t)count); mixin((uint32_t)selected); mixin((uint32_t)(range_km * 16)); mixin(set.font);
-  mixin((uint32_t)set.units);
+  mixin((uint32_t)set.units ^ ((uint32_t)set.units_split << 4) ^ ((uint32_t)set.temp_unit << 5) ^ ((uint32_t)set.wind_unit << 6) ^ ((uint32_t)set.dist_unit << 8) ^ ((uint32_t)set.alt_unit << 10) ^ ((uint32_t)set.speed_unit << 12) ^ ((uint32_t)set.label_limit << 14) ^ ((uint32_t)set.time_12h << 22) ^ ((uint32_t)set.logo_bg_style << 23));
+  mixin(set.logo_bg_color);
+  const ClockCfg &rck = clockFor(set, 0);
   mixin((set.labels ? 1u : 0) | (set.altitude ? 2u : 0) | (set.tag ? 4u : 0) | (set.tag_route ? 8u : 0) | (set.tag_type ? 16u : 0) |
         (set.tag_level ? 32u : 0) | (set.tag_speed ? 64u : 0) | (set.declutter ? 128u : 0) | (set.logos ? 256u : 0) | (set.card ? 512u : 0) |
-        (set.clock && clock_min >= 0 ? 1024u : 0) | (alert[0] ? 2048u : 0) | (set.type_names ? 4096u : 0) | (set.metric ? 8192u : 0));
+        (rck.enabled && clock_min >= 0 ? 1024u : 0) | (alert[0] ? 2048u : 0) | (set.type_names ? 4096u : 0) | (set.metric ? 8192u : 0) |
+        (set.card_avoid_clock ? 16384u : 0) | ((uint32_t)set.lang << 15) | (set.show_vectors ? 131072u : 0));
+  if (rck.enabled && clock_min >= 0) {
+    mixin(((uint32_t)rck.size) ^ ((uint32_t)rck.style << 6) ^ ((uint32_t)(uint16_t)rck.x << 8) ^ ((uint32_t)(uint16_t)rck.y << 20));
+    mixin(rck.color); mixin(rck.bg_color);
+  }
   // the highlighted aircraft's logo may arrive at any moment; when it does the box grows to hold it
   const Logo *logo = set.logos && logos && (set.tag || set.card) && selected >= 0 && selected < count && ac[selected].airline_icao[0] ? logos->logo(ac[selected].airline_icao) : nullptr;
   mixin((uint32_t)(uintptr_t)logo);
-  for (int i = 0; i < count; i++) { mixin((uint32_t)(int32_t)(ac[i].lat * 1e5)); mixin((uint32_t)(int32_t)(ac[i].lon * 1e5)); mixin((uint8_t)ac[i].callsign[0]); }
+  for (int i = 0; i < count; i++) { key = mixBytes(key, &ac[i].lat, sizeof ac[i].lat); key = mixBytes(key, &ac[i].lon, sizeof ac[i].lon); mixin((uint8_t)ac[i].callsign[0]); }
   if (key == layout_key_) return;                                    // same frame: already done
   layout_key_ = key;
 
   setFont(set.font);
   static Box taken[MAX_AIRCRAFT * 2 + 3];                            // icons and labels, the clock, the notice and the tag box
+  static uint16_t taken_band[MAX_AIRCRAFT * 2 + 3];                  // 9-bit row-band mask (1 bit per 40 px strip)
   static float sx[MAX_AIRCRAFT], sy[MAX_AIRCRAFT];
+  static int16_t icon_idx[MAX_AIRCRAFT];
   static bool seen[MAX_AIRCRAFT];
   int n_taken = 0;
+  auto pushTaken = [&](const Box &b) { taken[n_taken] = b; taken_band[n_taken] = bandMask(b.y0, b.y1); n_taken++; };
   for (int i = 0; i < count; i++) {
     seen[i] = project(ac[i], sx[i], sy[i]);
-    if (seen[i]) taken[n_taken++] = Box{(int)sx[i] - 12, (int)sy[i] - 12, (int)sx[i] + 13, (int)sy[i] + 13};
+    if (seen[i]) { icon_idx[i] = (int16_t)n_taken; pushTaken(Box{(int)sx[i] - 12, (int)sy[i] - 12, (int)sx[i] + 13, (int)sy[i] + 13}); }
+    else icon_idx[i] = -1;
   }
-  const int n_icons = n_taken;                                       // what follows is furniture, not aircraft
-  if (set.clock && clock_min >= 0) taken[n_taken++] = Box{CLOCK_X0, CLOCK_Y, SCREEN_W - CLOCK_X0, CLOCK_Y + lineHeight(2) + 4};
-  if (alert[0]) taken[n_taken++] = Box{ALERT_X0, ALERT_Y, SCREEN_W - ALERT_X0, ALERT_Y + ALERT_H};
+  if (rck.enabled && clock_min >= 0) pushTaken(clockBox(rck, clock_utc, set.time_12h));
+  if (alert[0]) pushTaken(Box{ALERT_X0, ALERT_Y, SCREEN_W - ALERT_X0, ALERT_Y + ALERT_H});
 
   tag_w_ = 0;
   tag_logo_ = logo;
   if (selected >= 0 && selected < count && seen[selected] && set.tag) {
     const Aircraft &a = ac[selected];
     char route[16], data[48];
-    tagText(set, a, route, sizeof route, data, sizeof data);
-    const int line = lineHeight(2) + 3, small = lineHeight(1) + 3;
-    int w = Canvas::textWidth(a.callsign, 2), h = line - 3;
-    if (route[0]) { int rw = Canvas::textWidth(route, 2); if (rw > w) w = rw; h += line; }
-    if (data[0]) { int dw = Canvas::textWidth(data, 1); if (dw > w) w = dw; h += small; }
-    w += 10; h += 8;
-    if (logo) { w += LOGO_SIZE + 6; if (h < LOGO_SIZE + 8) h = LOGO_SIZE + 8; }
-    const int x = (int)sx[selected], y = (int)sy[selected], gap = 20;
-    const int cand[4][2] = {{x + gap, y - h / 2}, {x - gap - w, y - h / 2}, {x - w / 2, y + gap}, {x - w / 2, y - gap - h}};
-    int bx = cand[0][0], by = cand[0][1];
+    int w = 0, h = 0, text_h = 0;
+    tagMetrics(set, a, logo, w, h, text_h, route, sizeof route, data, sizeof data);
+    tag_text_h_ = (int16_t)text_h;
+    memcpy(tag_route_, route, sizeof route);
+    memcpy(tag_data_, data, sizeof data);
+    const int x = (int)sx[selected], y = (int)sy[selected], gap = 20, dg = 15;
+    const int cand[8][2] = {
+      {x + gap, y - h / 2}, {x - gap - w, y - h / 2},
+      {x - w / 2, y - gap - h}, {x - w / 2, y + gap},
+      {x - dg - w, y - dg - h}, {x + dg, y - dg - h},
+      {x - dg - w, y + dg}, {x + dg, y + dg}
+    };
     const Box notice{ALERT_X0, ALERT_Y, SCREEN_W - ALERT_X0, ALERT_Y + ALERT_H};
-    for (int k = 0; k < 4; k++) {
+    const bool has_clock = rck.enabled && clock_min >= 0;
+    const bool avoid_clk = set.card_avoid_clock && has_clock;
+    const Box cbox = has_clock ? clockBox(rck, clock_utc, set.time_12h) : Box{0, 0, 0, 0};
+    int bx = 0, by = 0;
+    bool placed = false;
+    // Pass 1: inside the circle, clear of notice and (when enabled) clear of the clock.
+    for (int k = 0; k < 8 && !placed; k++) {
       Box b{cand[k][0], cand[k][1], cand[k][0] + w, cand[k][1] + h};
-      if (boxInScope(b, 3) && !(alert[0] && overlap(b, notice))) { bx = cand[k][0]; by = cand[k][1]; break; }   // on the glass and clear of the notice
+      if (boxInScope(b, 4) && !(alert[0] && overlap(b, notice)) && !(avoid_clk && overlap(b, cbox))) { bx = cand[k][0]; by = cand[k][1]; placed = true; }
+    }
+    // Pass 2: if not dodging the clock, accept any candidate inside the circle and clear of notice.
+    if (!placed && !avoid_clk) {
+      for (int k = 0; k < 8 && !placed; k++) {
+        Box b{cand[k][0], cand[k][1], cand[k][0] + w, cand[k][1] + h};
+        if (boxInScope(b, 4) && !(alert[0] && overlap(b, notice))) { bx = cand[k][0]; by = cand[k][1]; placed = true; }
+      }
+      for (int k = 0; k < 8 && !placed; k++) {
+        Box b{cand[k][0], cand[k][1], cand[k][0] + w, cand[k][1] + h};
+        if (boxInScope(b, 4)) { bx = cand[k][0]; by = cand[k][1]; placed = true; }
+      }
+    }
+    // Pass 3: pull radially inward toward CENTRE (and dodge the clock when requested) keeping all 4 corners inside the circle.
+    if (!placed) {
+      const Box own_icon{x - 14, y - 14, x + 14, y + 14};
+      const float start_cx = (x > CENTRE ? (float)(x - dg - w / 2) : (float)(x + dg + w / 2));
+      const float start_cy = (y > CENTRE ? (float)(y - dg - h / 2) : (float)(y + dg + h / 2));
+      int fb_icon_x = 0, fb_icon_y = 0; bool have_fb_icon = false;
+      int fb_any_x = (int)lroundf(CENTRE - w * 0.5f), fb_any_y = (int)lroundf(CENTRE - h * 0.5f); bool have_fb_any = false;
+      for (int s = 0; s <= 100; s++) {
+        const float t = (float)s * 0.01f;
+        const int cx = (int)lroundf(start_cx + (CENTRE - start_cx) * t);
+        const int cy = (int)lroundf(start_cy + (CENTRE - start_cy) * t);
+        const int tx = clampInt(cx - w / 2, 4, SCREEN_W - 4 - w);
+        const int ty = clampInt(cy - h / 2, 4, SCREEN_H - 4 - h);
+        const Box b{tx, ty, tx + w, ty + h};
+        if (!boxInScope(b, 4)) continue;
+        if (!have_fb_any) { fb_any_x = tx; fb_any_y = ty; have_fb_any = true; }
+        if (overlap(b, own_icon)) continue;
+        if (!have_fb_icon) { fb_icon_x = tx; fb_icon_y = ty; have_fb_icon = true; }
+        if (!(alert[0] && overlap(b, notice)) && !(avoid_clk && overlap(b, cbox))) { bx = tx; by = ty; placed = true; break; }
+      }
+      // If radial pull still grazed the clock, try the 4 anchor sides around the clock box and take the closest clear one.
+      if (!placed && avoid_clk) {
+        const int mid_x = (cbox.x0 + cbox.x1) / 2 - w / 2;
+        const int mid_y = (cbox.y0 + cbox.y1) / 2 - h / 2;
+        const int dodge[4][2] = {{mid_x, cbox.y0 - 4 - h}, {mid_x, cbox.y1 + 4}, {cbox.x0 - 4 - w, mid_y}, {cbox.x1 + 4, mid_y}};
+        int best_d2 = 0;
+        for (int k = 0; k < 4; k++) {
+          const int tx = clampInt(dodge[k][0], 4, SCREEN_W - 4 - w);
+          const int ty = clampInt(dodge[k][1], 4, SCREEN_H - 4 - h);
+          const Box b{tx, ty, tx + w, ty + h};
+          if (!boxInScope(b, 4) || overlap(b, cbox) || overlap(b, own_icon) || (alert[0] && overlap(b, notice))) continue;
+          const int dx = tx + w / 2 - x, dy = ty + h / 2 - y, d2 = dx * dx + dy * dy;
+          if (!placed || d2 < best_d2) { bx = tx; by = ty; best_d2 = d2; placed = true; }
+        }
+      }
+      // Last resort: any in-circle candidate clearing notice, then clearing own_icon, then any in-circle spot.
+      if (!placed && avoid_clk) {
+        for (int k = 0; k < 8 && !placed; k++) {
+          Box b{cand[k][0], cand[k][1], cand[k][0] + w, cand[k][1] + h};
+          if (boxInScope(b, 4) && !(alert[0] && overlap(b, notice))) { bx = cand[k][0]; by = cand[k][1]; placed = true; }
+        }
+      }
+      if (!placed) {
+        if (have_fb_icon) { bx = fb_icon_x; by = fb_icon_y; }
+        else { bx = fb_any_x; by = fb_any_y; }
+      }
     }
     tag_x_ = (int16_t)bx; tag_y_ = (int16_t)by; tag_w_ = (int16_t)w; tag_h_ = (int16_t)h;
-    taken[n_taken++] = Box{bx - 2, by - 2, bx + w + 2, by + h + 2};
+    pushTaken(Box{bx - 2, by - 2, bx + w + 2, by + h + 2});
   }
 
   const int h2 = lineHeight(2), h = h2 + (set.altitude ? 2 + lineHeight(1) : 0);
@@ -642,8 +794,10 @@ void Radar::layoutLabels() const {
     int n_near = 0;
     if (set.declutter) {
       const Box reach{x - 18 - w, y - 17 - h, x + 18 + w, y + 17 + h};
+      const uint16_t rmask = bandMask(reach.y0, reach.y1);
+      const int own = icon_idx[i];
       for (int q = 0; q < n_taken; q++) {
-        if (q < n_icons && taken[q].x0 == (int)sx[i] - 12 && taken[q].y0 == (int)sy[i] - 12) continue;   // its own icon
+        if (q == own || !(taken_band[q] & rmask)) continue;
         if (overlap(reach, taken[q])) near[n_near++] = (uint8_t)q;
       }
     }
@@ -659,36 +813,72 @@ void Radar::layoutLabels() const {
       if (!set.declutter && t >= 2 && best_cost < 1000000) break;    // without tidying: right, else left, unless neither is on the glass
     }
     a.label_slot = (uint8_t)best; a.label_x = (int16_t)cand[best][0]; a.label_y = (int16_t)cand[best][1];
-    if (set.labels) taken[n_taken++] = Box{a.label_x, a.label_y, a.label_x + w, a.label_y + h};
+    if (set.labels) pushTaken(Box{a.label_x, a.label_y, a.label_x + w, a.label_y + h});
   }
 }
 
 // Small box beside the highlighted aircraft: callsign, then whichever extra lines the settings ask for.
 static void drawLogo(Canvas &c, const Logo &l, int x, int y) {
-  if (c.skip(x, y, x + LOGO_SIZE - 1, y + LOGO_SIZE - 1, c.record ? mixBytes(mixIn(mixIn(23, (uint32_t)x), (uint32_t)y), &l, sizeof l) : 0)) return;
-  for (int ly = 0; ly < LOGO_SIZE; ly++) {
-    if (!c.hasRow(y + ly)) continue;
+  uint32_t h = 0;
+  if (c.record) {
+    const uint32_t lh = l.hash ? l.hash : mixBytes(mixBytes(23, l.px, sizeof l.px), l.alpha, sizeof l.alpha);
+    h = mixIn(mixIn(mixIn(23, (uint32_t)x), (uint32_t)y), lh);
+  }
+  if (c.skip(x, y, x + LOGO_SIZE - 1, y + LOGO_SIZE - 1, h)) return;
+  const int ly0 = y < c.y0 ? c.y0 - y : 0;
+  const int ly1 = y + LOGO_SIZE > c.y0 + c.rows ? c.y0 + c.rows - y : LOGO_SIZE;
+  const int lx0 = x < 0 ? -x : 0;
+  const int lx1 = x + LOGO_SIZE > SCREEN_W ? SCREEN_W - x : LOGO_SIZE;
+  for (int ly = ly0; ly < ly1; ly++) {
+    uint16_t *out = c.row(y + ly) + x;
     const uint16_t *px = l.px + ly * LOGO_SIZE;
     const uint8_t *a = l.alpha + ly * LOGO_SIZE;
-    for (int lx = 0; lx < LOGO_SIZE; lx++)
-      if (a[lx]) c.blend(x + lx, y + ly, px[lx], a[lx]);
+    for (int lx = lx0; lx < lx1; lx++) {
+      const int av = a[lx];
+      if (!av) continue;
+      out[lx] = av >= 255 ? px[lx] : mix(out[lx], px[lx], av);
+    }
   }
 }
 
-static void drawTag(Canvas &c, const Settings &set, const Aircraft &a, int bx, int by, int w, int h, const Logo *logo) {
-  char route[16], data[48];
-  tagText(set, a, route, sizeof route, data, sizeof data);
-  const int line = lineHeight(2) + 3;
-  c.blendRect(bx, by, w, h, COL_CARD, 225);
-  c.blendRect(bx, by, w, 1, COL_SEL, 255); c.blendRect(bx, by + h - 1, w, 1, COL_SEL, 255);
-  c.blendRect(bx, by, 1, h, COL_SEL, 255); c.blendRect(bx + w - 1, by, 1, h, COL_SEL, 255);
-  int tx = bx + 5, ty = by + 5;
-  if (logo) {
-    drawLogo(c, *logo, bx + 4, by + (h - LOGO_SIZE) / 2);
-    tx += LOGO_SIZE + 6;
-    int lines = 1 + (route[0] ? 1 : 0), text_h = lines * line - 3 + (data[0] ? lineHeight(1) + 3 : 0);
-    if (text_h < h - 8) ty = by + (h - text_h) / 2;                  // a short tag: centre the text beside the logo
+static void drawRoundedBorder(Canvas &c, int x, int y, int w, int h, Color edge, int alpha = 255) {
+  if (w < 3 || h < 3) return;
+  c.blendRect(x + 1, y, w - 2, 1, edge, alpha);
+  c.blendRect(x + 1, y + h - 1, w - 2, 1, edge, alpha);
+  c.blendRect(x, y + 1, 1, h - 2, edge, alpha);
+  c.blendRect(x + w - 1, y + 1, 1, h - 2, edge, alpha);
+}
+
+static void drawLogoBadge(Canvas &c, const Settings &set, const Logo &l, int x, int y, int pad) {
+  if (set.logo_bg_style == 0) {
+    const int bw = LOGO_SIZE + pad * 2;
+    const Color bg = rgb24(set.logo_bg_color);
+    c.blendRect(x + 1, y + 1, bw - 2, bw - 2, bg, 255);
+    drawRoundedBorder(c, x, y, bw, bw, dim(bg, 0.72f), 255);
   }
+  drawLogo(c, l, x + pad, y + pad);
+}
+
+static void drawTag(Canvas &c, const Settings &set, const Aircraft &a, int bx, int by, int w, int h, int text_h, const char *route, const char *data, const Logo *logo) {
+  const int line = lineHeight(2) + 3;
+  drawRoundedBorder(c, bx, by, w, h, COL_SEL, 255);
+  int tx = bx + 7;
+  const int ty_start = by + (h - text_h) / 2;
+  if (logo) {
+    if (set.logo_bg_style == 0) {
+      c.blendRect(bx + 1, by + 1, LOGO_PANE_W, h - 2, rgb24(set.logo_bg_color), 255);
+      c.blendRect(bx + 1 + LOGO_PANE_W, by + 1, 1, h - 2, COL_SEL, 210);
+      c.blendRect(bx + 2 + LOGO_PANE_W, by + 1, w - 3 - LOGO_PANE_W, h - 2, COL_CARD, 232);
+    } else {
+      c.blendRect(bx + 1, by + 1, w - 2, h - 2, COL_CARD, 232);
+      c.blendRect(bx + 1 + LOGO_PANE_W, by + 3, 1, h - 6, COL_RING, 160);
+    }
+    drawLogo(c, *logo, bx + 1 + (LOGO_PANE_W - LOGO_SIZE) / 2, by + (h - LOGO_SIZE) / 2);
+    tx = bx + 2 + LOGO_PANE_W + 6;
+  } else {
+    c.blendRect(bx + 1, by + 1, w - 2, h - 2, COL_CARD, 232);
+  }
+  int ty = ty_start;
   c.text(tx, ty, a.callsign, 2, COL_SEL); ty += line;
   if (route[0]) { c.text(tx, ty, route, 2, COL_ROUTE); ty += line; }
   if (data[0]) c.text(tx, ty, data, 1, COL_LABEL);
@@ -724,10 +914,11 @@ void Radar::workOut(const Aircraft &a, bool sel, Blip &b) const {
     hold((int)tx, (int)ty, (int)tx, (int)ty);
   }
   b.tx0 = (int16_t)(x0 - 4); b.ty0 = (int16_t)(y0 - 4); b.tx1 = (int16_t)(x1 + 5); b.ty1 = (int16_t)(y1 + 5);   // room for soft edges
+  b.label_w = (uint16_t)Canvas::textWidth(a.callsign, 2);
   x0 = x - 32; y0 = y - 32; x1 = x + 33; y1 = y + 33;                // the widest thing round an aircraft is the distress ring
   if (sel && set.tag && tag_w_ > 0) hold(tag_x_, tag_y_, tag_x_ + tag_w_, tag_y_ + tag_h_);
   else if (set.labels || sel) {                                      // a letter may lean out a little
-    const int w = Canvas::textWidth(a.callsign, 2), w2 = set.altitude ? 80 : 0;
+    const int w = b.label_w, w2 = set.altitude ? 80 : 0;
     hold(a.label_x - 8, a.label_y - 2, a.label_x + (w > w2 ? w : w2) + 8, a.label_y + lineHeight(2) + 2 + lineHeight(1) + 2);
   }
   b.x0 = (int16_t)x0; b.y0 = (int16_t)y0; b.x1 = (int16_t)x1; b.y1 = (int16_t)y1;
@@ -745,70 +936,255 @@ static void fmt03(char *out, int v) {
   *out = 0;
 }
 
-HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, const Logo *logo) {
+HOT static void drawAircraft(Canvas &c, const Radar &r, const Aircraft &a, const Blip &b, bool sel, const int16_t *tag, int tag_text_h, const char *tag_route, const char *tag_data, const Logo *logo, bool allow_label = true) {
   // Drawing only what changed: pass over an aircraft that has nothing in the cells this strip needs.
   uint32_t t = CYCLES();                                             // speed test: where strip time goes
   auto lap = [&](uint32_t &acc) { const uint32_t n = CYCLES(); if (!c.record) acc += n - t; t = n; };
-  if (b.trail_n && !(c.plan && c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0))) drawTrail(c, b);
+  if (b.trail_n && !(c.plan && (b.ty1 < c.y0 || b.ty0 >= c.y0 + c.rows || c.skip(b.tx0, b.ty0, b.tx1, b.ty1, 0)))) drawTrail(c, b);
   lap(draw_trail_cy);
-  if (c.plan ? c.skip(b.x0, b.y0, b.x1, b.y1, 0) : b.y1 < c.y0 || b.y0 >= c.y0 + c.rows) return;
+  if (b.y1 < c.y0 || b.y0 >= c.y0 + c.rows || (c.plan && c.skip(b.x0, b.y0, b.x1, b.y1, 0))) return;
   const Settings &set = r.set;
   const bool emerg = isEmergencySquawk(a.squawk);
   const float x = b.x, y = b.y;
   const Color col = b.col, label = b.label, level = b.level;
+  if (set.show_vectors && !a.on_ground && a.speed_kt >= 30.0f) {
+    const float vlen = fminf(28.0f, fmaxf(8.0f, a.speed_kt * 0.04f));
+    const float a_rad = a.track_deg * PI_F / 180.0f;
+    c.line(x, y, x + sinf(a_rad) * vlen, y - cosf(a_rad) * vlen, col, 150);
+  }
   drawIcon(c, set.shapes ? a.shape : Shape::Unknown, x, y, a.track_deg, col);
   if (sel) c.ring(x, y, 17, COL_SEL);
   if (emerg) c.ring(x, y, 20.0f + (float)(r.now_ms % 1000) * 0.008f, COL_EMERG);
   lap(draw_icon_cy);
   struct Lap { decltype(lap) &f; ~Lap() { f(draw_label_cy); } } label_lap{lap};   // the rest, whichever way it returns
-  if (sel && set.tag && tag[2] > 0) { drawTag(c, set, a, tag[0], tag[1], tag[2], tag[3], logo); return; }
-  if (!set.labels && !sel) return;
+  if (sel && set.tag && tag[2] > 0) {
+    const float x1 = (float)(tag[0] + tag[2]), y1 = (float)(tag[1] + tag[3]);
+    const float lx = x < tag[0] ? (float)tag[0] : x > x1 ? x1 : x;
+    const float ly = y < tag[1] ? (float)tag[1] : y > y1 ? y1 : y;
+    const float dx = lx - x, dy = ly - y, dist = sqrtf(dx * dx + dy * dy);
+    if (dist > 28.0f) c.line(x + dx * (17.0f / dist), y + dy * (17.0f / dist), lx, ly, COL_SEL, 80);
+    drawTag(c, set, a, tag[0], tag[1], tag[2], tag[3], tag_text_h, tag_route, tag_data, logo);
+    return;
+  }
+  if ((!set.labels || !allow_label) && !sel) return;
+  if (!sel && set.label_limit == 1) return;
   const int h2 = lineHeight(2);
   if (a.label_slot >= 2) {                                           // moved away from its aircraft: a short tick ties them together
-    float x1 = a.label_x + Canvas::textWidth(a.callsign, 2), y1 = a.label_y + h2 + (set.altitude ? 2 + lineHeight(1) : 0);
+    float x1 = a.label_x + b.label_w, y1 = a.label_y + h2 + (set.altitude ? 2 + lineHeight(1) : 0);
     float lx = x < a.label_x ? a.label_x : x > x1 ? x1 : x, ly = y < a.label_y ? a.label_y : y > y1 ? y1 : y;   // nearest point of the label
     c.line(x, y, lx, ly, label, 110);
   }
   c.text(a.label_x, a.label_y, a.callsign, 2, sel ? COL_SEL : label);
   if (set.altitude) {
     char fl[12];                                                     // room for any int, however odd the data
-    if (set.metric) snprintf(fl, sizeof fl, "%dm", altitudeMeters(a.alt_ft));
+    AltUnit au = effAltUnit(set);
+    if (au == AltUnit::M) snprintf(fl, sizeof fl, "%dm", altitudeMeters(a.alt_ft));
+    else if (au == AltUnit::Ft && !set.metric && set.units_split) snprintf(fl, sizeof fl, "%dft", a.alt_ft);
     else fmt03(fl, a.alt_ft / 100);
     c.text(a.label_x, a.label_y + h2 + 2, emerg ? a.squawk : fl, 1, emerg ? COL_EMERG : level);
   }
 }
 
+static bool cardVisibleNow(const Settings &set, uint32_t now_ms) {
+  if (set.card) return true;
+  if (!set.card_auto) return false;
+  const uint32_t show_ms = (uint32_t)(set.card_seconds < 5 ? 5 : set.card_seconds > 30 ? 30 : set.card_seconds) * 1000UL;
+  const uint32_t pause_ms = (uint32_t)(set.card_pause_s < 10 ? 10 : set.card_pause_s > 300 ? 300 : set.card_pause_s) * 1000UL;
+  const uint32_t period = show_ms + pause_ms;
+  return period > 0 && (now_ms % period) < show_ms;
+}
+
+static void cardFieldText(const Radar &r, const Aircraft &a, char code, char *out, size_t n) {
+  const Settings &set = r.set;
+  switch (code) {
+    case '1': snprintf(out, n, "%s", a.callsign[0] ? a.callsign : a.hex); break;
+    case '2': snprintf(out, n, "%s", a.reg[0] ? a.reg : "--"); break;
+    case '3': snprintf(out, n, "%s", a.type[0] ? typeShown(set, a.type) : "--"); break;
+    case '4': levelText(set, a.alt_ft, out, n); break;
+    case '5': speedText(set, a.speed_kt, out, n); break;
+    case '6': snprintf(out, n, "%s", a.squawk[0] ? a.squawk : "--"); break;
+    case '7': snprintf(out, n, "%03d\xF8", (int)a.track_deg); break;
+    case '8': {
+      float km = (float)distanceKm(r.home_lat, r.home_lon, a.lat, a.lon);
+      if (useMiles(set)) snprintf(out, n, "%.1fmi", (double)milesOf(km));
+      else if (useNm(set)) snprintf(out, n, "%.1fnm", (double)nmOf(km));
+      else snprintf(out, n, "%.1fkm", (double)km);
+      break;
+    }
+    case '9': snprintf(out, n, "%s", a.hex); break;
+    default: out[0] = 0; break;
+  }
+}
+
 // The card takes the half of the screen the selected aircraft is not in, so it never hides its own aircraft.
-static void drawCard(Canvas &c, const Settings &set, const Aircraft &a, bool at_top, const Logo *logo) {
-  const int top = at_top ? 0 : 208, bottom = at_top ? 152 : SCREEN_H;
-  const int y = at_top ? 34 : top + 9;                               // first text line
-  c.blendRect(0, top, SCREEN_W, bottom - top, COL_CARD, 225);
+// Honours compact_card, card_opacity, and card_fields (capped at 6 fields so the screen never gets cluttered).
+static void drawCard(Canvas &c, const Radar &r, const Aircraft &a, bool at_top, const Logo *logo) {
+  const Settings &set = r.set;
+  const int card_h = set.compact_card ? 120 : 152;
+  const int top = at_top ? 0 : SCREEN_H - card_h, bottom = at_top ? card_h : SCREEN_H;
+  const int y = at_top ? (set.compact_card ? 20 : 34) : top + (set.compact_card ? 7 : 9);
+  const int alpha = clampInt((int)set.card_opacity, 30, 100) * 255 / 100;
+  c.blendRect(0, top, SCREEN_W, bottom - top, COL_CARD, alpha);
   c.blendRect(30, at_top ? bottom - 1 : top, SCREEN_W - 60, 1, COL_RING, 255);
-  char line[48];
-  c.textCentred(180, y, a.airline[0] ? a.airline : "Private / unknown", 2, COL_SEL);
+  char line[64];
+  const char *priv = set.lang == Lang::PtBr ? "Privado / desconhecido" : set.lang == Lang::Es ? "Privado / desconocido" : "Private / unknown";
+  const char *noroute = set.lang == Lang::PtBr ? "sem rota" : set.lang == Lang::Es ? "sin ruta" : "no route";
+  c.textCentred(180, y, a.airline[0] ? a.airline : priv, set.compact_card ? 1 : 2, COL_SEL);
   if (a.origin[0] && a.dest[0]) snprintf(line, sizeof line, "%s > %s", a.origin, a.dest);
-  else snprintf(line, sizeof line, "no route");
-  const int medium = lineHeight(2) + 7, large = lineHeight(3) + 8;   // 23 and 32 with the classic font
-  if (logo) {                                                        // the logo sits beside the route, the pair centred
-    const int w = Canvas::textWidth(line, 3), x0 = 180 - (LOGO_SIZE + 8 + w) / 2;
-    drawLogo(c, *logo, x0, y + medium + lineHeight(3) / 2 - LOGO_SIZE / 2);
-    c.text(x0 + LOGO_SIZE + 8, y + medium, line, 3, COL_ROUTE);
-  } else c.textCentred(180, y + medium, line, 3, COL_ROUTE);
-  snprintf(line, sizeof line, "%s  %s", a.callsign, typeShown(set, a.type));
-  c.textCentred(180, y + medium + large, line, 2, COL_LABEL);
-  char level[16], speed[20];
-  levelText(set, a.alt_ft, level, sizeof level); speedText(set, a.speed_kt, speed, sizeof speed);
-  snprintf(line, sizeof line, "%s %s %03d\xF8", level, speed, (int)a.track_deg);
-  c.textCentred(180, y + medium + large + medium, line, 2, COL_LABEL);
+  else snprintf(line, sizeof line, "%s", noroute);
+  const int route_sz = set.compact_card ? 2 : 3;
+  const int medium = lineHeight(set.compact_card ? 1 : 2) + (set.compact_card ? 4 : 7);
+  const int large = lineHeight(route_sz) + (set.compact_card ? 5 : 8);
+  if (logo && !set.compact_card) {                                   // the logo sits in a soft-light badge beside the route, the pair centred
+    const int badge = LOGO_SIZE + 4;
+    const int w = Canvas::textWidth(line, route_sz), x0 = 180 - (badge + 10 + w) / 2;
+    drawLogoBadge(c, set, *logo, x0, y + medium + lineHeight(route_sz) / 2 - badge / 2, 2);
+    c.text(x0 + badge + 10, y + medium, line, route_sz, COL_ROUTE);
+  } else c.textCentred(180, y + medium, line, route_sz, COL_ROUTE);
+  // Render chosen fields cleanly in up to 2 concise lines (max 6 items).
+  const char *fields = set.card_fields[0] ? set.card_fields : "1347";
+  char row1[64] = "", row2[64] = "", part[24];
+  int k1 = 0, k2 = 0, cnt = 0;
+  for (const char *p = fields; *p && cnt < 6; p++) {
+    cardFieldText(r, a, *p, part, sizeof part);
+    if (!part[0]) continue;
+    if (cnt < 3) k1 += snprintf(row1 + k1, sizeof row1 - k1, "%s%s", k1 ? "  " : "", part);
+    else k2 += snprintf(row2 + k2, sizeof row2 - k2, "%s%s", k2 ? "  " : "", part);
+    cnt++;
+  }
+  const int fsz = set.compact_card ? 1 : 2;
+  const int fstep = lineHeight(fsz) + (set.compact_card ? 4 : 7);
+  if (row1[0]) c.textCentred(180, y + medium + large, row1, fsz, COL_LABEL);
+  if (row2[0]) c.textCentred(180, y + medium + large + fstep, row2, fsz, COL_LABEL);
+}
+
+static bool ensureClockCache(ClockCache &cc, const char *hm, uint8_t font, int sz, bool outline) {
+  if (cc.valid && cc.font == font && cc.size == (uint8_t)sz && cc.outline == outline && strcmp(cc.text, hm) == 0)
+    return true;
+  int ox = 0, oy = 0, w = 0, h = 0;
+  if (!rasterizeTextScaledAlpha(hm, sz, cc.fg, CLOCK_CACHE_W, CLOCK_CACHE_H, ox, oy, w, h, outline ? 1 : 0)) {
+    cc.valid = false;
+    return false;
+  }
+  if (outline) {
+    for (int y = 0; y < h; y++) {
+      uint8_t *bdst = cc.bg + y * w;
+      for (int x = 0; x < w; x++) {
+        uint8_t m = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+          const int sy = y + dy;
+          if (sy < 0 || sy >= h) continue;
+          const uint8_t *frow = cc.fg + sy * w;
+          for (int dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const int sx = x + dx;
+            if (sx < 0 || sx >= w) continue;
+            if (frow[sx] > m) m = frow[sx];
+          }
+        }
+        bdst[x] = m ? (uint8_t)div255((int)m * CLOCK_OUTLINE_ALPHA) : 0;
+      }
+    }
+  }
+  cc.valid = true;
+  cc.font = font;
+  cc.size = (uint8_t)sz;
+  cc.outline = outline;
+  size_t len = strlen(hm);
+  if (len >= sizeof cc.text) len = sizeof cc.text - 1;
+  memcpy(cc.text, hm, len);
+  cc.text[len] = 0;
+  cc.ox = (int16_t)ox;
+  cc.oy = (int16_t)oy;
+  cc.tw = (int16_t)Canvas::textScaledWidth(hm, sz);
+  cc.w = (uint16_t)w;
+  cc.h = (uint16_t)h;
+  return true;
 }
 
 static void drawClock(Canvas &c, const Radar &r) {
-  if (!r.set.clock || r.clock_min < 0) return;
+  const ClockCfg &ck = clockFor(r.set, r.page);
+  if (!ck.enabled || r.clock_min < 0) return;
+  setFont(r.set.font);
   char hm[32];                                                       // room for any int, however odd the clock
-  snprintf(hm, sizeof hm, "%02d:%02d%s", r.clock_min / 60 % 24, r.clock_min % 60, r.clock_utc ? "Z" : "");
-  const int w = Canvas::textWidth(hm, 2);
-  c.blendRect(180 - w / 2 - 4, CLOCK_Y, w + 8, lineHeight(2) + 4, COL_CARD, 200);   // a backing, so the axis does not run through the digits
-  c.textCentred(180, CLOCK_Y + 2, hm, 2, COL_SWEEP);
+  formatClockTime(hm, sizeof hm, r.clock_min, r.clock_utc, r.set.time_12h);
+  const int sz = clockSizeOf(ck);
+  const int cx = clampInt(ck.x, 0, SCREEN_W - 1), cy = clampInt(ck.y, 0, SCREEN_H - 1);
+  const Color fg = rgb24(ck.color), bg = rgb24(ck.bg_color);
+  const bool outline = (ck.style == 2);
+  if (r.cache && ensureClockCache(r.cache->clock, hm, r.set.font, sz, outline)) {
+    const ClockCache &cc = r.cache->clock;
+    if (ck.style == 0) c.blendRect(cx - cc.tw / 2 - 4, cy, cc.tw + 8, sz + 4, bg, 200);
+    const int x0 = cx - cc.tw / 2 + cc.ox;
+    const int y0 = cy + 2 + cc.oy;
+    const int w = cc.w, h = cc.h;
+    uint32_t sum = 0;
+    if (c.record) {
+      sum = mixIn(mixIn(mixIn(mixIn(15, fg), outline ? bg : 0u), (uint32_t)x0), (uint32_t)y0);
+      sum = mixIn(sum, (uint32_t)((sz << 16) | (r.set.font << 8) | ck.style));
+      sum = mixBytes(sum, hm, strlen(hm));
+    }
+    if (c.skip(x0, y0, x0 + w - 1, y0 + h - 1, sum)) return;
+    if (y0 + h <= c.y0 || y0 >= c.y0 + c.rows || x0 + w <= 0 || x0 >= SCREEN_W) return;
+    const int ly0 = y0 < c.y0 ? c.y0 - y0 : 0;
+    const int ly1 = y0 + h > c.y0 + c.rows ? c.y0 + c.rows - y0 : h;
+    const int lx0 = x0 < 0 ? -x0 : 0;
+    const int lx1 = x0 + w > SCREEN_W ? SCREEN_W - x0 : w;
+    if (outline) {
+      for (int ly = ly0; ly < ly1; ly++) {
+        uint16_t *out = c.row(y0 + ly) + x0;
+        const uint8_t *fa_row = cc.fg + ly * w;
+        const uint8_t *ba_row = cc.bg + ly * w;
+        for (int lx = lx0; lx < lx1; lx++) {
+          const int ba = ba_row[lx];
+          const int fa = fa_row[lx];
+          if (!ba && !fa) continue;
+          Color p = out[lx];
+          if (ba) p = mix(p, bg, ba);
+          if (fa) p = fa >= 255 ? fg : mix(p, fg, fa);
+          out[lx] = p;
+        }
+      }
+    } else {
+      for (int ly = ly0; ly < ly1; ly++) {
+        uint16_t *out = c.row(y0 + ly) + x0;
+        const uint8_t *fa_row = cc.fg + ly * w;
+        for (int lx = lx0; lx < lx1; lx++) {
+          const int fa = fa_row[lx];
+          if (!fa) continue;
+          out[lx] = fa >= 255 ? fg : mix(out[lx], fg, fa);
+        }
+      }
+    }
+    return;
+  }
+  const int w = Canvas::textScaledWidth(hm, sz), h = sz;
+  if (ck.style == 0) {
+    c.blendRect(cx - w / 2 - 4, cy, w + 8, h + 4, bg, 200);
+    c.textScaledCentred(cx, cy + 2, hm, sz, fg);
+  } else if (outline) {
+    static const int8_t OFF[8][2] = {{-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1}};
+    for (int i = 0; i < 8; i++) c.textScaledCentred(cx + OFF[i][0], cy + 2 + OFF[i][1], hm, sz, bg);
+    c.textScaledCentred(cx, cy + 2, hm, sz, fg);
+  } else {
+    c.textScaledCentred(cx, cy + 2, hm, sz, fg);
+  }
+}
+
+static void drawQrOverlay(Canvas &c, const Radar &r) {
+  if (!r.qr_url[0]) return;
+  QrCode qr;
+  if (!encodeQr(r.qr_url, qr)) return;
+  const int quiet = 2, scale = qr.size <= 25 ? 5 : 4;
+  const int box = (qr.size + quiet * 2) * scale;
+  const int x0 = (SCREEN_W - box) / 2, y0 = (SCREEN_H - box) / 2 - 14;
+  c.blendRect(0, 0, SCREEN_W, SCREEN_H, rgb(0, 0, 0), 215);
+  c.blendRect(x0, y0, box, box, rgb(255, 255, 255), 255);
+  const Color blk = rgb(0, 0, 0);
+  for (int y = 0; y < qr.size; y++)
+    for (int x = 0; x < qr.size; x++)
+      if (qr.at(x, y)) c.rect(x0 + (x + quiet) * scale, y0 + (y + quiet) * scale, scale, scale, blk);
+  c.textCentred(180, y0 + box + 12, r.qr_url, 1, COL_SWEEP);
 }
 
 // The notice at the top, on top of everything: an emergency flashes red, a visitor is steady amber.
@@ -828,22 +1204,35 @@ HOT void Radar::draw(Canvas &c) const {
     drawPage(c, *this, *pages);
     drawClock(c, *this);
     drawNotice(c, *this);
+    drawQrOverlay(c, *this);
     return;
   }
   const MapImage *underlay = set.map && map && map->ready ? map : nullptr;
   if (cache && cache->valid && cache->key == scopeKey(*this, underlay)) drawScopeCached(c, *cache, set.sweep, sweep_deg);
   else drawScope(c, set, sweep_deg, underlay);
-  if (underlay && map_credit[0]) c.textCentred(180, 337, map_credit, 1, rgb(150, 150, 150));
+  if (underlay && map_credit[0] && set.credit_opacity > 0) {
+    const int op = clampInt((int)set.credit_opacity, 0, 100);
+    const int tw = Canvas::textWidth(map_credit, 1);
+    const int th = lineHeight(1);
+    const int cy = 326;
+    c.blendRect(180 - tw / 2 - 4, cy - 2, tw + 8, th + 3, rgb(0, 0, 0), 140 * op / 100);
+    const int cv = 235 * op / 100;
+    c.textCentred(180, cy, map_credit, 1, rgb(cv, cv, cv));
+  }
 
   if (set.sweep) {
     float t = sweep_deg * PI_F / 180.0f;
     c.line(CENTRE, CENTRE, CENTRE + sinf(t) * RADAR_RADIUS, CENTRE - cosf(t) * RADAR_RADIUS, COL_SWEEP);
   }
-  char label[20];
-  if (imperialUnits(set.units)) snprintf(label, sizeof label, "%d mi", distanceMiles(range_km));
-  else snprintf(label, sizeof label, "%d km", (int)range_km);
-  c.text((int)CENTRE + 5, (int)(CENTRE - RADAR_RADIUS) + 6, label, 1, COL_TEXT_DIM);
-  c.text((int)CENTRE - 11, (int)(CENTRE - RADAR_RADIUS) + 6, "N", 1, COL_TEXT_DIM);
+  if (set.hud_opacity > 0) {
+    char label[20];
+    if (useMiles(set)) snprintf(label, sizeof label, "%d mi", distanceMiles(range_km));
+    else if (useNm(set)) snprintf(label, sizeof label, "%d nm", distanceNm(range_km));
+    else snprintf(label, sizeof label, "%d km", (int)range_km);
+    const Color hcol = dim(COL_TEXT_DIM, clampInt((int)set.hud_opacity, 0, 100) / 100.0f);
+    c.text((int)CENTRE + 5, (int)(CENTRE - RADAR_RADIUS) + 6, label, 1, hcol);
+    c.text((int)CENTRE - 11, (int)(CENTRE - RADAR_RADIUS) + 6, "N", 1, hcol);
+  }
 
   // A strip drawn to a plan comes after a first pass over the very same frame, which has worked all this out already.
   const bool worked_out = c.plan && cache;
@@ -855,21 +1244,37 @@ HOT void Radar::draw(Canvas &c) const {
     return b;
   };
   const int16_t tag[4] = {tag_x_, tag_y_, tag_w_, tag_h_};
+  int labels_drawn = 0;
   for (int i = 0; i < count; i++) {
     if (i == selected) continue;
     const Blip &b = blip(i);
-    if (b.shown) drawAircraft(c, *this, ac[i], b, false, tag, nullptr);
+    if (!b.shown) continue;
+    const bool allow_lbl = !(set.label_limit > 1 && labels_drawn >= (int)set.label_limit);
+    drawAircraft(c, *this, ac[i], b, false, tag, tag_text_h_, tag_route_, tag_data_, nullptr, allow_lbl);
+    if (allow_lbl && set.labels && set.label_limit != 1) labels_drawn++;
   }
   c.disc(CENTRE, CENTRE, 2.5f, COL_SWEEP);
   drawClock(c, *this);
   if (selected >= 0 && selected < count) {
     const Blip &b = blip(selected);
     if (b.shown) {
-      if (set.card) drawCard(c, set, ac[selected], b.y > CENTRE, tag_logo_);
-      drawAircraft(c, *this, ac[selected], b, true, tag, tag_logo_);
+      if (cardVisibleNow(set, now_ms)) {
+        const int card_h = set.compact_card ? 120 : 152;
+        bool at_top = b.y > CENTRE;
+        const ClockCfg &rck = clockFor(set, 0);
+        if (set.card_avoid_clock && rck.enabled && clock_min >= 0) {
+          const Box cb = clockBox(rck, clock_utc, set.time_12h);
+          const Box top_card{0, 0, SCREEN_W, card_h}, bot_card{0, SCREEN_H - card_h, SCREEN_W, SCREEN_H};
+          if (at_top && overlap(top_card, cb) && !overlap(bot_card, cb)) at_top = false;
+          else if (!at_top && overlap(bot_card, cb) && !overlap(top_card, cb)) at_top = true;
+        }
+        drawCard(c, *this, ac[selected], at_top, tag_logo_);
+      }
+      drawAircraft(c, *this, ac[selected], b, true, tag, tag_text_h_, tag_route_, tag_data_, tag_logo_);
     }
   }
   drawNotice(c, *this);
+  drawQrOverlay(c, *this);
 }
 
 // ---- demo traffic (all names made up) ----

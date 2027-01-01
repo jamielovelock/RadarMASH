@@ -104,9 +104,9 @@ TEST(airline_comes_from_the_callsign) {
   CHECK(parseRoute(r, strlen(r), info) == RouteResult::Found && strcmp(info.airline_icao, "RDR") == 0);
 }
 
-TEST(logo_source_is_a_setting_and_empty_by_default) {
+TEST(logo_source_is_a_setting_and_defaults_to_github) {
   Config c;
-  CHECK(c.logo_url[0] == 0);                                    // no logos unless the user points at some
+  CHECK(strcmp(c.logo_url, LOGO_DEFAULT_GITHUB) == 0);          // empty by default; user sets a logo provider
   const char *set = "{\"logo_url\":\"https://logos.example.org/{icao}.png\"}";
   CHECK(configFromJson(set, strlen(set), c) && strcmp(c.logo_url, "https://logos.example.org/{icao}.png") == 0);
   char buf[CONFIG_JSON_MAX];

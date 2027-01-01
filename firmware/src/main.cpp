@@ -43,6 +43,8 @@
 #include "control.h"
 #include "feed.h"
 #include "flash_mode.h"
+#include "i18n_data.h"
+#include "json.h"
 #include "networks.h"
 #include "panel_init.h"
 #include "pages.h"
@@ -52,7 +54,7 @@
 #include "secrets.h"                                 // optional: Wi-Fi details for a development build
 #endif
 
-#define FW_VERSION "0.5.0-dev"
+#define FW_VERSION "0.8.2"
 // Map and data servers ask programs to say who they are and where to find them.
 #define USER_AGENT "RadarMASH/" FW_VERSION " (+https://github.com/jamielovelock/RadarMASH)"
 
@@ -86,6 +88,26 @@ static Visitors visitors;                           // notices for unusual aircr
 static Button button;
 static char api_key_now[25] = "";                   // the control key in force (a copy of the setting; empty for none)
 static char visitor_types[96] = "";
+static char watchlist_cfg[160] = "";
+static char weather_url_cfg[416] = "";
+static char hostname_cfg[32] = "radarmash";
+static char weather_format_cfg[16] = "open-meteo";
+static char weather_auth_cfg[16] = "none";
+static char weather_key_cfg[97] = "";
+static uint32_t weather_cfg_hash = 0;
+static char ntp_primary_cfg[64] = "pool.ntp.org";
+static char ntp_secondary_cfg[64] = "time.cloudflare.com";
+static bool ntp_reconfig_needed = false;
+static uint32_t ntp_sync_req_ms = 0;
+static long long ntp_last_sync = 0;
+static uint32_t wake_until_ms = 0, qr_until_ms = 0;
+static bool rain_layer_cfg = false;
+static uint8_t rain_opacity_cfg = 55;
+static char rain_host[64] = "", rain_path[96] = "";
+static long long rain_ts = 0;
+static uint32_t rain_ms = 0;
+static bool ota_auto_check_cfg = false, ota_auto_done = false, ota_update_avail = false;
+static char ota_latest[32] = "", ota_release_url[128] = "", ota_check_status[32] = "not checked";
 static uint16_t page_cycle_s = 0;
 
 // True only if the external memory chip really answered and is usable as heap (the Arduino flag alone is not proof).
@@ -338,11 +360,14 @@ static void drawFrame(bool demo) {
     static uint32_t noted = 0;
     if (t0 - noted > 2000) { noted = t0; pages.seen.note(radar, (long long)time(nullptr), t0); }
   }
+  if (qr_until_ms && (int32_t)(t0 - qr_until_ms) >= 0) { qr_until_ms = 0; radar.qr_url[0] = 0; }
+  if (wake_until_ms && (int32_t)(t0 - wake_until_ms) >= 0) wake_until_ms = 0;
   watch.tick(radar, t0, radar.set.alerts && live_mode);
   visitors.tick(radar, t0, radar.set.visitors);
   pageTick(radar, watch, page_cycle_s, t0);
   pages.utc_offset_min = clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min;
   radar.clock_min = (int16_t)clockMinutes((long long)time(nullptr), clock_auto ? (zone_known ? zone_min : 0) : clock_offset_min);
+  if (time(nullptr) > 1700000000 && ntp_last_sync == 0) ntp_last_sync = (long long)time(nullptr);
   radar.clock_utc = clock_auto && !zone_known;       // zone not found yet: UTC, marked Z
   radar.tick(t0);
   renderFrame();
@@ -370,6 +395,11 @@ static int refresh_s = 5;
 static int feed_count = -1, feed_errors = 0, feed_failing = 0, lookups = 0;
 static uint32_t feed_ok_ms = 0;
 static String feed_url = FEED_ADSB_FI;              // swapped between the two built-in feeds when one stops answering
+static char feed_proto_cfg[8] = "auto";             // "auto", "http", or "sse"
+static char feed_auth_cfg[16] = "none";             // "none", "x-api-key", "bearer", "api-auth", "rapidapi", "query"
+static char feed_key_cfg[97] = "";                  // optional ADS-B token/API key (never exposed in JSON)
+static char map_key_cfg[97] = "";                   // optional map tile token/API key (never exposed in JSON)
+static volatile bool raw_tiles_dirty = false;
 static bool include_ground = false;
 static Aircraft *fresh = nullptr;                   // the feed task's working list (in PSRAM when there is some)
 
@@ -404,9 +434,27 @@ static void closeLink() {
   link_open = false;
 }
 
+static String urlHostOnly(const String &url) {
+  int start = url.indexOf("://");
+  if (start < 0) return String();
+  start += 3;
+  int slash = url.indexOf('/', start);
+  String auth = slash < 0 ? url.substring(start) : url.substring(start, slash);
+  int colon = auth.indexOf(':');
+  return colon >= 0 ? auth.substring(0, colon) : auth;
+}
+
+static uint32_t authHash(const char *mode, const char *secret) {
+  uint32_t h = 2166136261u;
+  for (const char *p = mode ? mode : ""; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+  h = (h ^ 0xFFu) * 16777619u;
+  for (const char *p = secret ? secret : ""; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+  return h;
+}
+
 // Sends a request and returns the HTTP code, or less than 1 if there was no answer. The caller reads all of the reply and
 // then calls doneLink(true), or doneLink(false) if it did not: what is left of one reply must not be taken for the next.
-static int getLink(const String &url) {
+static int getLink(const String &url, const char *auth_mode = nullptr, const char *auth_key = nullptr) {
   int slash = url.indexOf('/', url.indexOf("://") + 3);
   String site = slash < 0 ? url : url.substring(0, slash);
   bool secured = url.startsWith("https://");
@@ -424,7 +472,18 @@ static int getLink(const String &url) {
     HTTPClient &http = kept_link->http;
     http.setUserAgent(USER_AGENT);
     http.setConnectTimeout(8000); http.setTimeout(8000);
-    int code = (secured ? http.begin(kept_link->tls, url) : http.begin(plain_client, url)) ? http.GET() : -100;
+    bool begun = secured ? http.begin(kept_link->tls, url) : http.begin(plain_client, url);
+    if (begun && auth_mode && auth_key && auth_key[0]) {
+      if (strcmp(auth_mode, "x-api-key") == 0) http.addHeader("X-Api-Key", auth_key);
+      else if (strcmp(auth_mode, "bearer") == 0) http.addHeader("Authorization", String("Bearer ") + auth_key);
+      else if (strcmp(auth_mode, "api-auth") == 0) http.addHeader("api-auth", auth_key);
+      else if (strcmp(auth_mode, "rapidapi") == 0) {
+        http.addHeader("X-RapidAPI-Key", auth_key);
+        String h = urlHostOnly(url);
+        if (h.length()) http.addHeader("X-RapidAPI-Host", h);
+      }
+    }
+    int code = begun ? http.GET() : -100;
     if (code > 0 || !again) return code;
     closeLink();                                     // the site had closed the kept one: once more, with a new one
   }
@@ -435,8 +494,8 @@ static void doneLink(bool all_read) {
   if (!all_read || !kept_link->site.startsWith("https://") || !kept_link->http.connected()) closeLink();
 }
 
-static bool httpsGet(const String &url, String &body) {
-  int code = getLink(url);
+static bool httpsGet(const String &url, String &body, const char *auth_mode = nullptr, const char *auth_key = nullptr) {
+  int code = getLink(url, auth_mode, auth_key);
   bool ok = code == 200 || code == 404;             // 404 is the route service's "unknown callsign"
   if (ok) body = kept_link->http.getString();
   if (!ok || !body.length()) { fail_code = code == 200 ? -200 : code; fail_ms = millis() | 1; }
@@ -445,15 +504,7 @@ static bool httpsGet(const String &url, String &body) {
   return ok;
 }
 
-static void pollFeed() {
-  double lat, lon; int nm, limit;
-  { Lock lock; lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm()); limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); }
-  String url, url_before;
-  { Lock lock; url = url_before = feed_url; }
-  url.replace("{lat}", String(lat, 4)); url.replace("{lon}", String(lon, 4)); url.replace("{nm}", String(nm));
-  String body;
-  int n = httpsGet(url, body) ? parseAircraft(body.c_str(), body.length(), lat, lon, include_ground, fresh, limit) : -1;
-  body = String();
+static void applyParsedFeed(int n, double lat, double lon, const String &url_before) {
   Lock lock;
   if (radar.home_lat != lat || radar.home_lon != lon) return;   // the scope moved while this was being fetched: wrong sky
   if (n < 0) {
@@ -474,9 +525,252 @@ static void pollFeed() {
   radar.update(fresh, n, millis());
   if (!watch.away) {                                 // what has been seen from home, and anything unusual among it
     pages.seen.note(radar, (long long)time(nullptr), millis());
-    if (radar.set.visitors) visitors.check(radar, visitor_types, radar.set.visitor_heli, millis());
+    if (radar.set.visitors || watchlist_cfg[0] || (radar.set.alert_mask & (ALERT_JUMBO | ALERT_HELI | ALERT_HEAVY | ALERT_ARRIVALS)))
+      visitors.check(radar, visitor_types, radar.set.visitor_heli, millis(), watchlist_cfg, radar.set.alert_mask, radar.set.alert_seconds);
   }
   feed_count = n; feed_ok_ms = millis(); feed_failing = 0;
+}
+
+static bool useSseFor(const String &url, const char *proto) {
+  if (strcmp(proto, "http") == 0) return false;
+  if (strcmp(proto, "sse") == 0) return url.startsWith("http://");
+  return url.startsWith("http://") && url.indexOf("/stream") >= 0;
+}
+static String substituteFeedUrl(const String &tmpl, double lat, double lon, int nm, int every_s, bool add_interval) {
+  String url = tmpl;
+  url.replace("{lat}", String(lat, 4)); url.replace("{lon}", String(lon, 4)); url.replace("{nm}", String(nm));
+  if (add_interval && url.indexOf("interval=") < 0 && url.indexOf("/stream") >= 0) {
+    url += (url.indexOf('?') >= 0 ? "&interval=" : "?interval=") + String(constrain(every_s, 1, 30));
+  }
+  return url;
+}
+static String fallbackPollUrl(const String &sse_tmpl) {
+  String fb = sse_tmpl;
+  if (fb.indexOf("/v2/stream/") >= 0) {
+    fb.replace("/v2/stream/", "/v2/point/");
+    int q = fb.indexOf('?');
+    if (q >= 0) fb.remove(q);
+  }
+  return fb;
+}
+
+static void pollFeedUrl(const String &url_tmpl) {
+  double lat, lon; int nm, limit; bool ground, ageom;
+  char auth_mode[16], auth_key[97];
+  {
+    Lock lock;
+    lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm());
+    limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); ground = include_ground; ageom = radar.set.alt_geom;
+    snprintf(auth_mode, sizeof auth_mode, "%s", feed_auth_cfg);
+    snprintf(auth_key, sizeof auth_key, "%s", feed_key_cfg);
+  }
+  String url = substituteFeedUrl(url_tmpl, lat, lon, nm, refresh_s, false);
+  if (url.indexOf("{key}") >= 0) {
+    if (!auth_key[0]) { applyParsedFeed(-1, lat, lon, url_tmpl); return; }
+    url.replace("{key}", auth_key);
+  }
+  String body;
+  int n = httpsGet(url, body, auth_mode, auth_key) ? parseAircraft(body.c_str(), body.length(), lat, lon, ground, fresh, limit, ageom) : -1;
+  body = String();
+  applyParsedFeed(n, lat, lon, url_tmpl);
+}
+
+static void pollFeed() {
+  String url_before;
+  { Lock lock; url_before = feed_url; }
+  pollFeedUrl(url_before);
+}
+
+// ---- persistent plain-HTTP SSE reader (LAN proxy streaming, zero extra TLS/library RAM) ----
+static WiFiClient sse_client;
+static bool sse_active = false, sse_chunked = false, sse_chunk_need_crlf = false, sse_skip_line = false;
+static int sse_chunk_left = 0;
+static uint32_t sse_last_rx_ms = 0, sse_retry_at_ms = 0, sse_events = 0;
+static char *sse_line = nullptr;
+static size_t sse_line_cap = 0, sse_line_len = 0;
+static char sse_hdr[256];
+static size_t sse_hdr_len = 0;
+static String sse_cur_url = "";
+static char sse_cur_proto[8] = "auto";
+static uint32_t sse_cur_auth_hash = 0;
+static double sse_lat = 0, sse_lon = 0;
+static int sse_nm = 0, sse_refresh_s = 0, sse_limit = 0;
+static bool sse_alt_geom = false;
+static bool sse_ground = false, feed_is_sse = false;
+
+static void closeSse() {
+  if (sse_client.connected()) sse_client.stop();
+  sse_active = false; sse_chunked = false; sse_chunk_need_crlf = false; sse_skip_line = false;
+  sse_chunk_left = 0; sse_line_len = 0; sse_hdr_len = 0;
+  sse_cur_url = "";
+  Lock lock; feed_is_sse = false;
+}
+
+static bool parseHttpUrl(const String &url, String &host, uint16_t &port, String &path) {
+  if (!url.startsWith("http://")) return false;
+  int start = 7;
+  int slash = url.indexOf('/', start);
+  String authority = slash < 0 ? url.substring(start) : url.substring(start, slash);
+  path = slash < 0 ? "/" : url.substring(slash);
+  int colon = authority.indexOf(':');
+  if (colon >= 0) {
+    host = authority.substring(0, colon);
+    long p = authority.substring(colon + 1).toInt();
+    if (p <= 0 || p > 65535) return false;
+    port = (uint16_t)p;
+  } else {
+    host = authority; port = 80;
+  }
+  return host.length() > 0;
+}
+
+static bool sseReadLineTimeout(char *buf, size_t cap, uint32_t deadline_ms) {
+  size_t len = 0;
+  while ((int32_t)(millis() - deadline_ms) < 0) {
+    if (!sse_client.connected() && !sse_client.available()) return false;
+    while (sse_client.available()) {
+      int ch = sse_client.read();
+      if (ch < 0) break;
+      if (ch == '\r') continue;
+      if (ch == '\n') { buf[len] = 0; return true; }
+      if (len + 1 < cap) buf[len++] = (char)ch;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  return false;
+}
+
+static bool openSse(const String &url_tmpl) {
+  closeSse();
+  if (!sse_line || !sse_line_cap) return false;
+  double lat, lon; int nm, limit, every; bool ground;
+  char auth_mode[16], auth_key[97];
+  {
+    Lock lock;
+    lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm());
+    limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); every = constrain(refresh_s, 1, 30); ground = include_ground;
+    snprintf(auth_mode, sizeof auth_mode, "%s", feed_auth_cfg);
+    snprintf(auth_key, sizeof auth_key, "%s", feed_key_cfg);
+  }
+  String full = substituteFeedUrl(url_tmpl, lat, lon, nm, every, true);
+  if (full.indexOf("{key}") >= 0) {
+    if (!auth_key[0]) return false;
+    full.replace("{key}", auth_key);
+  }
+  String host, path; uint16_t port = 80;
+  if (!parseHttpUrl(full, host, port, path)) return false;
+  sse_client.setTimeout(1000);
+  if (!sse_client.connect(host.c_str(), port, 4000)) {
+    fail_code = -1; fail_ms = millis() | 1;
+    Lock lock; feed_errors++;
+    return false;
+  }
+  sse_client.setNoDelay(true);
+  String req = "GET " + path + " HTTP/1.1\r\nHost: " + host + (port != 80 ? ":" + String(port) : "") +
+               "\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nUser-Agent: " USER_AGENT;
+  if (auth_key[0]) {
+    if (strcmp(auth_mode, "x-api-key") == 0) req += "\r\nX-Api-Key: " + String(auth_key);
+    else if (strcmp(auth_mode, "bearer") == 0) req += "\r\nAuthorization: Bearer " + String(auth_key);
+    else if (strcmp(auth_mode, "api-auth") == 0) req += "\r\napi-auth: " + String(auth_key);
+    else if (strcmp(auth_mode, "rapidapi") == 0) req += "\r\nX-RapidAPI-Key: " + String(auth_key) + "\r\nX-RapidAPI-Host: " + host;
+  }
+  req += "\r\nConnection: close\r\n\r\n";
+  if (sse_client.print(req) == 0) { closeSse(); fail_code = -2; fail_ms = millis() | 1; Lock lock; feed_errors++; return false; }
+  uint32_t deadline = millis() + 4000UL;
+  if (!sseReadLineTimeout(sse_hdr, sizeof sse_hdr, deadline)) { closeSse(); fail_code = -3; fail_ms = millis() | 1; Lock lock; feed_errors++; return false; }
+  String status_line(sse_hdr);
+  if (status_line.indexOf(" 200 ") < 0) {
+    int sp = status_line.indexOf(' ');
+    fail_code = sp > 0 ? status_line.substring(sp + 1).toInt() : -4;
+    fail_ms = millis() | 1;
+    closeSse();
+    Lock lock; feed_errors++;
+    return false;
+  }
+  bool is_event_stream = false, chunked = false;
+  while (true) {
+    if (!sseReadLineTimeout(sse_hdr, sizeof sse_hdr, deadline)) { closeSse(); fail_code = -5; fail_ms = millis() | 1; Lock lock; feed_errors++; return false; }
+    if (!sse_hdr[0]) break;
+    String h(sse_hdr);
+    h.toLowerCase();
+    if (h.startsWith("content-type:") && h.indexOf("text/event-stream") >= 0) is_event_stream = true;
+    if (h.startsWith("transfer-encoding:") && h.indexOf("chunked") >= 0) chunked = true;
+  }
+  if (!is_event_stream) { closeSse(); fail_code = -6; fail_ms = millis() | 1; Lock lock; feed_errors++; return false; }
+  sse_cur_url = url_tmpl; snprintf(sse_cur_proto, sizeof sse_cur_proto, "%s", feed_proto_cfg);
+  sse_cur_auth_hash = authHash(auth_mode, auth_key);
+  sse_lat = lat; sse_lon = lon; sse_nm = nm; sse_refresh_s = every; sse_limit = limit; sse_ground = ground;
+  { Lock lock; sse_alt_geom = radar.set.alt_geom; }
+  sse_chunked = chunked; sse_chunk_left = 0; sse_chunk_need_crlf = false; sse_skip_line = false;
+  sse_line_len = 0; sse_hdr_len = 0; sse_last_rx_ms = millis(); sse_active = true;
+  Lock lock; feed_is_sse = true;
+  return true;
+}
+
+static void sseConsumeLine() {
+  if (sse_skip_line) { sse_skip_line = false; sse_line_len = 0; return; }
+  sse_line[sse_line_len] = 0;
+  if (strncmp(sse_line, "data:", 5) == 0) {
+    const char *p = sse_line + 5;
+    if (*p == ' ') p++;
+    size_t plen = strlen(p);
+    if (plen > 2 && *p == '{') {
+      bool ageom_now = false;
+      { Lock lock; ageom_now = radar.set.alt_geom; }
+      int n = parseAircraft(p, plen, sse_lat, sse_lon, sse_ground, fresh, sse_limit, ageom_now);
+      if (n >= 0) {
+        applyParsedFeed(n, sse_lat, sse_lon, sse_cur_url);
+        Lock lock; sse_events++;
+      }
+    }
+  }
+  sse_line_len = 0;
+}
+
+static void sseConsumeByte(uint8_t b) {
+  if (b == '\r') return;
+  if (b == '\n') { sseConsumeLine(); return; }
+  if (sse_skip_line) return;
+  if (sse_line_len + 1 < sse_line_cap) sse_line[sse_line_len++] = (char)b;
+  else sse_skip_line = true;
+}
+
+// Returns 1 while healthy, 0 on network disconnect/timeout (backoff before retry), -1 if settings changed (reconnect right away).
+static int tickSse(const String &url_now, const char *proto_now) {
+  double lat, lon; int nm, limit, every; bool ground, ageom; uint32_t ah;
+  { Lock lock; lat = radar.home_lat; lon = radar.home_lon; nm = feedRadiusNm(radar.feedRangeKm()); limit = constrain((int)radar.set.max_aircraft, 1, MAX_AIRCRAFT); every = constrain(refresh_s, 1, 30); ground = include_ground; ageom = radar.set.alt_geom; ah = authHash(feed_auth_cfg, feed_key_cfg); }
+  if (url_now != sse_cur_url || strcmp(proto_now, sse_cur_proto) != 0 || ah != sse_cur_auth_hash || lat != sse_lat || lon != sse_lon || nm != sse_nm || every != sse_refresh_s || limit != sse_limit || ground != sse_ground || ageom != sse_alt_geom) return -1;
+  uint32_t rx_budget = millis() + 250UL;
+  while (sse_client.available() && (int32_t)(millis() - rx_budget) < 0) {
+    int ch = sse_client.read();
+    if (ch < 0) break;
+    sse_last_rx_ms = millis();
+    if (!sse_chunked) { sseConsumeByte((uint8_t)ch); continue; }
+    if (sse_chunk_need_crlf) {
+      if (ch == '\n') { sse_chunk_need_crlf = false; sse_chunk_left = 0; sse_hdr_len = 0; }
+      continue;
+    }
+    if (sse_chunk_left == 0) {
+      if (ch == '\r') continue;
+      if (ch == '\n') {
+        sse_hdr[sse_hdr_len] = 0;
+        unsigned long sz = strtoul(sse_hdr, nullptr, 16);
+        sse_hdr_len = 0;
+        if (sz == 0 || sz > 262144UL) return 0;       // clean EOF or invalid chunk size
+        sse_chunk_left = (int)sz;
+      } else if (sse_hdr_len + 1 < sizeof sse_hdr) sse_hdr[sse_hdr_len++] = (char)ch;
+      continue;
+    }
+    sseConsumeByte((uint8_t)ch);
+    if (--sse_chunk_left == 0) sse_chunk_need_crlf = true;
+  }
+  uint32_t max_quiet_ms = max<uint32_t>(12000UL, (uint32_t)sse_refresh_s * 4000UL);
+  if ((!sse_client.connected() && !sse_client.available()) || millis() - sse_last_rx_ms > max_quiet_ms) {
+    fail_code = -7; fail_ms = millis() | 1;
+    Lock lock; feed_errors++;
+    return 0;
+  }
+  return 1;
 }
 
 struct AirportEntry { char icao[5], iata[5]; double lat, lon; };
@@ -617,16 +911,30 @@ static bool zone_wanted = false;
 static double zone_lat = 0, zone_lon = 0, zone_for_lat = 1e9, zone_for_lon = 1e9;
 static int weather_fetches = 0;
 static void lookupZone() {
-  bool want; double lat, lon;
-  { Lock lock; want = zone_wanted; lat = zone_lat; lon = zone_lon; if (!want) { zone_known = false; pages.wx = Weather(); } }
-  bool moved = lat != zone_for_lat || lon != zone_for_lon;
+  bool want; double lat, lon; uint32_t wh;
+  char wurl[416], wfmt[16], wauth[16], wkey[97];
+  {
+    Lock lock;
+    want = zone_wanted; lat = zone_lat; lon = zone_lon; wh = weather_cfg_hash;
+    snprintf(wurl, sizeof wurl, "%s", weather_url_cfg[0] ? weather_url_cfg : WEATHER_OPEN_METEO);
+    snprintf(wfmt, sizeof wfmt, "%s", weather_format_cfg);
+    snprintf(wauth, sizeof wauth, "%s", weather_auth_cfg);
+    snprintf(wkey, sizeof wkey, "%s", weather_key_cfg);
+    if (!want) { zone_known = false; pages.wx = Weather(); }
+  }
+  static uint32_t zone_for_hash = 0;
+  bool moved = lat != zone_for_lat || lon != zone_for_lon || wh != zone_for_hash;
   uint32_t now = millis();
   if (!want || (!moved && zone_ms && now - zone_ms < (uint32_t)WEATHER_EVERY_S * 1000UL)) return;
-  zone_for_lat = lat; zone_for_lon = lon;
-  String url = WEATHER_OPEN_METEO, body;
+  zone_for_lat = lat; zone_for_lon = lon; zone_for_hash = wh;
+  String url = wurl, body;
   url.replace("{lat}", String(lat, 2)); url.replace("{lon}", String(lon, 2));     // to about a kilometre: all the weather needs
+  if (url.indexOf("{key}") >= 0) {
+    if (!wkey[0]) { Lock lock; zone_ms = now | 1; return; }
+    url.replace("{key}", wkey);
+  }
   Weather fresh_wx;
-  bool ok = httpsGet(url, body) && parseWeather(body.c_str(), body.length(), fresh_wx);
+  bool ok = httpsGet(url, body, wauth, wkey) && parseWeatherAuto(wfmt, body.c_str(), body.length(), fresh_wx);
   body = String();
   Lock lock;
   if (ok) { pages.wx = fresh_wx; zone_known = true; zone_min = fresh_wx.utc_offset_min; zone_ms = now | 1; weather_fetches++; }
@@ -783,6 +1091,12 @@ struct DeviceTiles : TileSource {
     for (RawTile &r : raw_tiles) if (r.data && r.z == z && r.x == x && r.y == y) { t = &r; break; }
     if (!t) {
       String url = map_url;
+      String mkey;
+      { Lock lock; mkey = map_key_cfg; }
+      if (url.indexOf("{key}") >= 0) {
+        if (!mkey.length()) { map_tiles_failed++; return nullptr; }
+        url.replace("{key}", mkey);
+      }
       url.replace("{z}", String(z)); url.replace("{x}", String(x)); url.replace("{y}", String(y)); url.replace("{s}", "a");
       uint8_t *data = nullptr; int len = 0;
       bool cached = false, keep;
@@ -820,14 +1134,133 @@ static bool mapSetup() {
   return true;
 }
 
+static bool displaySleeping();
+static void updateRainViewer() {
+  bool want;
+  { Lock lock; want = rain_layer_cfg && radar.set.map && !displaySleeping(); }
+  uint32_t now = millis();
+  if (!want || (rain_ms && now - rain_ms < 600000UL) || WiFi.status() != WL_CONNECTED) return;
+  String body;
+  char host[64], path[96]; long long ts = 0;
+  if (httpsGet(RAINVIEWER_URL, body) && parseRainViewerLatest(body.c_str(), body.length(), host, path, ts)) {
+    Lock lock;
+    bool changed = strcmp(rain_path, path) != 0;
+    memcpy(rain_host, host, sizeof rain_host);
+    memcpy(rain_path, path, sizeof rain_path);
+    rain_ts = ts; rain_ms = now | 1;
+    if (changed) map_built_for = "";
+  } else {
+    rain_ms = (now - 300000UL) | 1;
+  }
+}
+
+static bool otaCheckRemote() {
+  if (WiFi.status() != WL_CONNECTED) { snprintf(ota_check_status, sizeof ota_check_status, "offline"); return false; }
+  String body;
+  if (!httpsGet("https://api.github.com/repos/jamielovelock/RadarMASH/releases/latest", body)) {
+    snprintf(ota_check_status, sizeof ota_check_status, "error");
+    return false;
+  }
+  json::Span root = json::parse(body.c_str(), body.length()), tv, uv;
+  char tag[32] = "", rurl[128] = "";
+  if (!json::isObject(root) || !json::member(root, "tag_name", tv) || !json::string(tv, tag, sizeof tag)) {
+    snprintf(ota_check_status, sizeof ota_check_status, "invalid");
+    return false;
+  }
+  if (json::member(root, "html_url", uv)) json::string(uv, rurl, sizeof rurl);
+  const char *ver = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
+  Lock lock;
+  snprintf(ota_latest, sizeof ota_latest, "%s", ver);
+  snprintf(ota_release_url, sizeof ota_release_url, "%s", rurl);
+  ota_update_avail = (strcmp(ver, FW_VERSION) != 0 && ver[0] != 0);
+  snprintf(ota_check_status, sizeof ota_check_status, "%s", ota_update_avail ? "available" : "up to date");
+  return true;
+}
+
+// Optional RainViewer precipitation tile overlay blended over map_back using the same PSRAM PNG decoder and logoLine.
+struct LogoJob { uint8_t *rgba; int w, h; bool ok; };
+static int logoLine(PNGDRAW *d);
+static uint8_t *rain_rgba_buf = nullptr;
+static void blendRainOverlay(MapImage &img, double lat, double lon, float range_km, int z) {
+  if (!rain_layer_cfg || !rain_path[0] || !rain_host[0] || WiFi.status() != WL_CONNECTED || !psramOk()) return;
+  if (!rain_rgba_buf) rain_rgba_buf = (uint8_t *)heap_caps_malloc(TILE_SIZE * TILE_SIZE * 4, MALLOC_CAP_SPIRAM);
+  if (!rain_rgba_buf) return;
+  const int world = 1 << z;
+  const int tx = ((int)floor(mercatorX(lon, z) / TILE_SIZE) % world + world) % world;
+  const int ty = (int)floor(mercatorY(lat, z) / TILE_SIZE);
+  if (ty < 0 || ty >= world) return;
+  String rurl = String(rain_host) + rain_path + "/256/" + String(z) + "/" + String(tx) + "/" + String(ty) + "/2/1_1.png";
+  uint8_t *data = nullptr; int len = 0;
+  if (!fetchBytes(rurl, data, len)) return;
+  memset(rain_rgba_buf, 0, TILE_SIZE * TILE_SIZE * 4);
+  if (png->openRAM(data, len, logoLine) == PNG_SUCCESS) {
+    if (png->getWidth() == TILE_SIZE && png->getHeight() == TILE_SIZE) {
+      LogoJob rjob{rain_rgba_buf, TILE_SIZE, TILE_SIZE, true};
+      png->decode(&rjob, 0);
+      if (rjob.ok) {
+        const double km_per_px = (double)range_km / RADAR_RADIUS;
+        const double kx = 111.32 * cos(lat * 3.14159265358979 / 180.0);
+        const int op = constrain((int)rain_opacity_cfg, 10, 100);
+        static int16_t *rain_sx = nullptr;
+        if (!rain_sx) rain_sx = (int16_t *)heap_caps_malloc(SCREEN_W * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        if (!rain_sx) { png->close(); heap_caps_free(data); return; }
+        const double base_x = (double)tx * TILE_SIZE, base_y = (double)ty * TILE_SIZE;
+        for (int x = 0; x < SCREEN_W; x++) {
+          const int sx = (int)floor(mercatorX(lon + (x - CENTRE) * km_per_px / kx, z) - base_x);
+          rain_sx[x] = (sx >= 0 && sx < TILE_SIZE) ? (int16_t)sx : -1;
+        }
+        const float r2_lim = RADAR_RADIUS * RADAR_RADIUS;
+        for (int y = 0; y < SCREEN_H; y++) {
+          const int sy = (int)floor(mercatorY(lat + (CENTRE - y) * km_per_px / 110.57, z) - base_y);
+          if (sy < 0 || sy >= TILE_SIZE) continue;
+          const float dy = y - CENTRE, dy2 = dy * dy;
+          if (dy2 > r2_lim) continue;
+          const float half = sqrtf(r2_lim - dy2);
+          const int xs = max(0, (int)ceilf(CENTRE - half));
+          const int xe = min(SCREEN_W - 1, (int)floorf(CENTRE + half));
+          const uint8_t *prow = rain_rgba_buf + (size_t)sy * TILE_SIZE * 4;
+          uint16_t *dst_row = img.px + y * SCREEN_W;
+          for (int x = xs; x <= xe; x++) {
+            const int sx = rain_sx[x];
+            if (sx < 0) continue;
+            const uint8_t *p = prow + (size_t)sx * 4;
+            const int a = p[3] * op / 100;
+            if (a <= 4) continue;
+            const uint16_t bg = dst_row[x];
+            const int br = (bg >> 11) << 3, bgc = ((bg >> 5) & 63) << 2, bb = (bg & 31) << 3;
+            const int r = (br * (255 - a) + p[0] * a) / 255;
+            const int g = (bgc * (255 - a) + p[1] * a) / 255;
+            const int b = (bb * (255 - a) + p[2] * a) / 255;
+            dst_row[x] = rgb(r, g, b);
+          }
+        }
+      }
+    }
+    png->close();
+  }
+  heap_caps_free(data);
+}
+
 // Rebuild the map when home, range, style or source changes, and retry now and then while tiles are missing.
 static void updateMap() {
-  double lat, lon; float range; MapStyle style; bool want; int detail;
-  { Lock lock; lat = radar.home_lat; lon = radar.home_lon; range = radar.range_km; style = radar.set.map_style; want = radar.set.map; detail = radar.set.map_detail; }
+  if (raw_tiles_dirty) {
+    raw_tiles_dirty = false;
+    for (RawTile &r : raw_tiles) { if (r.data) { heap_caps_free(r.data); r.data = nullptr; } }
+    raw_next = 0; map_built_for = "";
+  }
+  double lat, lon; float range; MapStyle style; bool want; int detail, mzoom; uint32_t mkh;
+  {
+    Lock lock;
+    lat = radar.home_lat; lon = radar.home_lon; range = radar.range_km;
+    style = effectiveMapStyle(radar.set, radar.clock_min, pages.wx);
+    want = radar.set.map; detail = radar.set.map_detail; mzoom = radar.set.map_zoom_manual;
+    mkh = authHash("m", map_key_cfg);
+  }
   if (!want || !mapSetup()) return;
-  String key = String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + map_url;
+  String key = String(lat, 4) + "," + String(lon, 4) + "," + String(range, 0) + "," + String((int)style) + "," + String(detail) + "," + String(mzoom) + "," + map_url + "," + String(mkh) + "," + String(rain_layer_cfg ? rain_path : "");
   if (key == map_built_for && (map_missing == 0 || millis() - map_built_ms < 60000)) return;   // be gentle on the tile server
-  int missing = composeMap(*map_back, device_tiles, lat, lon, range, style, detail);
+  int missing = composeMap(*map_back, device_tiles, lat, lon, range, style, detail, mzoom);
+  blendRainOverlay(*map_back, lat, lon, range, map_back->zoom);
   Lock lock;
   MapImage *t = map_front; map_front = map_back; map_back = t;
   map_back->version = map_front->version;           // keep the two counters in step so every rebuild looks new
@@ -860,8 +1293,6 @@ struct DeviceLogos : LogoSource {
   void forgetAll() { for (Entry &e : entries) e.state = EMPTY; }
 };
 static DeviceLogos device_logos;
-
-struct LogoJob { uint8_t *rgba; int w, h; bool ok; };
 
 // One decoded line of a PNG, whatever kind it is, as red, green, blue, alpha.
 static int logoLine(PNGDRAW *d) {
@@ -946,13 +1377,58 @@ static void feedTask(void *) {
   fresh = (Aircraft *)heap_caps_malloc(sizeof(Aircraft) * MAX_AIRCRAFT, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
   for (int i = 0; fresh && i < MAX_AIRCRAFT; i++) new (&fresh[i]) Aircraft();
   route_cache = (RouteEntry *)heap_caps_calloc(ROUTES_KEPT, sizeof(RouteEntry), psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  sse_line_cap = psramOk() ? 131072 : 24576;
+  sse_line = (char *)heap_caps_malloc(sse_line_cap, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  uint32_t aux_last_ms = 0, route_last_ms = 0, fb_last_ms = 0;
   for (;;) {
     uint32_t began = millis();
-    if (link_wanted) { closeLink(); vTaskDelay(pdMS_TO_TICKS(100)); continue; }
-    updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
-    if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
-    if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) { pollFeed(); lookupRoutes(); }
-    uint32_t every = (uint32_t)constrain(refresh_s, 2, 300) * 1000UL, took = millis() - began;
+    if (link_wanted || displaySleeping()) { closeSse(); closeLink(); vTaskDelay(pdMS_TO_TICKS(250)); continue; }
+    if (ota_auto_check_cfg && !ota_auto_done && WiFi.status() == WL_CONNECTED && time(nullptr) > 1700000000) {
+      ota_auto_done = true; otaCheckRemote();
+    }
+    if (fresh && route_cache && live_mode && WiFi.status() == WL_CONNECTED) {
+      String url_now; char proto_now[8];
+      { Lock lock; url_now = feed_url; snprintf(proto_now, sizeof proto_now, "%s", feed_proto_cfg); }
+      if (useSseFor(url_now, proto_now)) {
+        if (!aux_last_ms || millis() - aux_last_ms >= 5000UL) {
+          updateRainViewer(); updateMap(); fetchOneLogo(); lookupZone(); watchWorld(); aux_last_ms = millis();
+        }
+        if (!route_last_ms || millis() - route_last_ms >= 3000UL) {
+          lookupRoutes(); route_last_ms = millis();
+        }
+        if (!sse_active && (int32_t)(millis() - sse_retry_at_ms) >= 0) {
+          if (!openSse(url_now)) {
+            String fb = fallbackPollUrl(url_now);
+            if (fb.length()) { pollFeedUrl(fb); fb_last_ms = millis(); }
+            sse_retry_at_ms = millis() + (uint32_t)constrain(refresh_s, 3, 10) * 1000UL;
+          }
+        }
+        if (sse_active) {
+          int st = tickSse(url_now, proto_now);
+          if (st == 1) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+          closeSse();
+          sse_retry_at_ms = st < 0 ? millis() : millis() + (uint32_t)constrain(refresh_s, 2, 10) * 1000UL;
+          if (st < 0) continue;
+        }
+        uint32_t every = (uint32_t)constrain(refresh_s, 1, 300) * 1000UL;
+        if (!fb_last_ms || millis() - fb_last_ms >= every) {
+          String fb = fallbackPollUrl(url_now);
+          if (fb.length()) pollFeedUrl(fb);
+          fb_last_ms = millis();
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+        continue;
+      }
+      closeSse();
+      updateRainViewer(); updateMap(); fetchOneLogo();
+      lookupZone(); watchWorld();
+      pollFeed(); lookupRoutes();
+    } else {
+      closeSse();
+      updateMap(); fetchOneLogo();                             // these can work from the kept copies before Wi-Fi is up
+      if (WiFi.status() == WL_CONNECTED) { lookupZone(); watchWorld(); }
+    }
+    uint32_t every = (uint32_t)constrain(refresh_s, 1, 300) * 1000UL, took = millis() - began;
     if (!live_mode || every > 30000 || WiFi.status() != WL_CONNECTED) closeLink();    // not worth the memory
     uint32_t rest = took < every ? every - took : 200;
     for (uint32_t from = millis(); millis() - from < rest && !link_wanted; ) vTaskDelay(pdMS_TO_TICKS(min<uint32_t>(100, rest)));
@@ -960,7 +1436,7 @@ static void feedTask(void *) {
 }
 
 // ---- Wi-Fi ----
-// The hotspot's own address. Not the usual 192.168.4.1: Android can take a private address in answer to its sign-in check
+// The hotspot's own address. Not a typical private router address: Android can take a private address in answer to its sign-in check
 // to mean "no internet", and then the setup page never pops up. 192.0.2.0/24 is reserved for documentation (RFC 5737), so
 // it does not count as private there and is nobody's real address either.
 #define AP_IP "192.0.2.1"
@@ -1195,8 +1671,12 @@ static void wifiTick(uint32_t now) {
     }
     wifi_lost_since = 0;
     if (!mdns_up) {
-      mdns_up = MDNS.begin("radarmash");                                   // reachable as radarmash.local
-      configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");             // certificates have dates, so the clock must be right
+      mdns_up = MDNS.begin(hostname_cfg[0] ? hostname_cfg : "radarmash");
+      configTime(0, 0, ntp_primary_cfg[0] ? ntp_primary_cfg : "pool.ntp.org", ntp_secondary_cfg[0] ? ntp_secondary_cfg : nullptr);
+      ntp_reconfig_needed = false;
+    } else if (ntp_reconfig_needed) {
+      configTime(0, 0, ntp_primary_cfg[0] ? ntp_primary_cfg : "pool.ntp.org", ntp_secondary_cfg[0] ? ntp_secondary_cfg : nullptr);
+      ntp_reconfig_needed = false;
     }
   } else {
     if (!wifi_lost_since) {
@@ -1215,7 +1695,7 @@ static void wifiTick(uint32_t now) {
       join_req.state = join_req.FAILED;
       if (portal) {
         WiFi.setAutoReconnect(false);
-        portal_hold_until = now + 5UL * 60UL * 1000UL;                     // time to type it again, even if the old network is back at once
+        portal_hold_until = (now + 5UL * 60UL * 1000UL) | 1;               // time to type it again, even if the old network is back at once
         showPortalNotes(true);
       }
       memset(&join_req.wanted, 0, sizeof join_req.wanted);
@@ -1225,8 +1705,9 @@ static void wifiTick(uint32_t now) {
     }
     return;
   }
+  if (portal_hold_until && (int32_t)(now - portal_hold_until) >= 0) portal_hold_until = 0;
   if (portal && up && joined_told_ms && (int32_t)(now - joined_told_ms) > 3000) stopPortal();   // joined, and the page has said so: done
-  if (portal && up && waited(now, wifi_ok_since, 45000) && (int32_t)(now - portal_hold_until) > 0) stopPortal();   // back on a network with nobody told (the known one returned, or the page went away)
+  if (portal && up && waited(now, wifi_ok_since, 45000) && !portal_hold_until) stopPortal();    // back on a network with nobody told (the known one returned, or the page went away)
   huntTick(now);
   bool hunting = hunt.state != hunt.IDLE;
   if (!portal && !up && !hunting && waited(now, wifi_lost_since, 60000)) startPortal();   // the network has gone: offer setup, keep trying
@@ -1240,11 +1721,19 @@ static void wifiTick(uint32_t now) {
 // Put the setup hotspot up for five minutes while still on the home network, to try the setup page from a phone.
 static void hWifiPortal() {
   touch();
-  portal_hold_until = millis() + 5UL * 60UL * 1000UL;
+  portal_hold_until = (millis() + 5UL * 60UL * 1000UL) | 1;
   startPortal();
   server.send(200, "application/json", String("{\"ap\":\"") + ap_name + "\",\"minutes\":5}");
 }
-static void hWifiPage() { server.send_P(200, "text/html", WIFI_HTML); }
+static void sendHtmlGz(const uint8_t *gz, size_t len) {
+  static const char ETAG[] = "\"" FW_VERSION "\"";
+  server.sendHeader("ETag", ETAG);
+  server.sendHeader("Cache-Control", "no-cache");
+  if (server.header("If-None-Match") == ETAG) { server.send(304, "text/plain", ""); return; }
+  server.sendHeader("Content-Encoding", "gzip");
+  server.send_P(200, "text/html; charset=utf-8", (const char *)gz, len);
+}
+static void hWifiPage() { sendHtmlGz(WIFI_HTML_GZ, WIFI_HTML_GZ_LEN); }
 static void hWifiScan() {
   int n = WiFi.scanComplete();
   if (n == WIFI_SCAN_FAILED || (server.hasArg("fresh") && n != WIFI_SCAN_RUNNING)) {
@@ -1254,20 +1743,30 @@ static void hWifiScan() {
     WiFi.scanDelete();
     n = WiFi.scanNetworks(true) == WIFI_SCAN_FAILED ? WIFI_SCAN_FAILED : WIFI_SCAN_RUNNING;
   }
-  String j = String("{\"scanning\":") + (n == WIFI_SCAN_RUNNING || n == WIFI_SCAN_FAILED ? "true" : "false") + ",\"networks\":[";   // failed: the page asks again
+  static char *scan_buf = nullptr;
+  if (!scan_buf) scan_buf = (char *)heap_caps_malloc(2560, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  if (!scan_buf) { server.send(500, "application/json", "{\"error\":\"oom\"}"); return; }
+  const bool scanning = (n == WIFI_SCAN_RUNNING || n == WIFI_SCAN_FAILED);
+  int pos = snprintf(scan_buf, 2560, "{\"scanning\":%s,\"networks\":[", scanning ? "true" : "false");
   int listed = 0;
-  for (int i = 0; i < n && listed < 20; i++) {
+  for (int i = 0; i < n && listed < 20 && pos > 0 && pos < 2450; i++) {
     String name = WiFi.SSID(i);
     if (!name.length()) continue;                                          // hidden networks have no name to show
+    const int rssi_i = WiFi.RSSI(i);
     bool stronger = false;
     for (int k = 0; k < n; k++)                                            // one entry per name: the strongest
-      if (k != i && WiFi.SSID(k) == name && (WiFi.RSSI(k) > WiFi.RSSI(i) || (WiFi.RSSI(k) == WiFi.RSSI(i) && k < i))) stronger = true;
+      if (k != i && WiFi.SSID(k) == name && (WiFi.RSSI(k) > rssi_i || (WiFi.RSSI(k) == rssi_i && k < i))) { stronger = true; break; }
     if (stronger) continue;
     char esc[80];
     jsonEscape(name.c_str(), esc, sizeof esc);
-    j += String(listed++ ? "," : "") + "{\"ssid\":\"" + esc + "\",\"rssi\":" + String(WiFi.RSSI(i)) + ",\"secure\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true") + "}";
+    int w = snprintf(scan_buf + pos, (size_t)(2560 - pos), "%s{\"ssid\":\"%s\",\"rssi\":%d,\"secure\":%s}",
+                     listed++ ? "," : "", esc, rssi_i, WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true");
+    if (w < 0 || pos + w >= 2550) break;
+    pos += w;
   }
-  server.send(200, "application/json", j + "]}");
+  if (pos < 0 || pos + 3 > 2560) { server.send(500, "application/json", "{\"error\":\"scan overflow\"}"); return; }
+  memcpy(scan_buf + pos, "]}", 3);
+  server.send(200, "application/json", scan_buf);
 }
 static void hWifiJoin() {
   touch();
@@ -1444,13 +1943,38 @@ static uint32_t fps = 0;
 
 static void applyConfig() {                         // caller holds the lock (or nothing else is running yet)
   watch.comeHome(radar);                            // settings are about home: if the scope is away at an emergency, come back
-  clock_auto = cfg.utc_auto; clock_offset_min = cfg.utc_offset_min;
+  clock_auto = cfg.utc_auto; clock_offset_min = cfg.utc_offset_min + (cfg.dst_offset ? 60 : 0);
   // The weather service is only asked when something needs it: the clock's zone, the weather page or dimming by the sun.
-  zone_wanted = cfg.home_set && (cfg.utc_auto || cfg.set.page_weather || cfg.night == 1); zone_lat = cfg.home_lat; zone_lon = cfg.home_lon;
+  zone_wanted = cfg.home_set && (cfg.utc_auto || cfg.set.page_weather || cfg.night == 1 || cfg.set.map_schedule == 2);
+  zone_lat = cfg.wx_follow_home ? cfg.home_lat : cfg.wx_lat;
+  zone_lon = cfg.wx_follow_home ? cfg.home_lon : cfg.wx_lon;
   pages.wx_wanted = zone_wanted; pages.units = cfg.units; pages.overhead_km = cfg.overhead_km;
+  pages.units_split = cfg.set.units_split; pages.temp_unit = cfg.set.temp_unit;
+  pages.wind_unit = cfg.set.wind_unit; pages.dist_unit = cfg.set.dist_unit;
+  pages.precip_unit = cfg.set.precip_unit; pages.alt_unit = cfg.set.alt_unit; pages.speed_unit = cfg.set.speed_unit;
+  pages.time_12h = cfg.set.time_12h; pages.wx_mask = cfg.set.wx_mask;
   snprintf(pages.airport, sizeof pages.airport, "%s", cfg.board_airport);
   snprintf(api_key_now, sizeof api_key_now, "%s", cfg.api_key);
   snprintf(visitor_types, sizeof visitor_types, "%s", cfg.visitor_types);
+  snprintf(watchlist_cfg, sizeof watchlist_cfg, "%s", cfg.watchlist);
+  snprintf(weather_url_cfg, sizeof weather_url_cfg, "%s", cfg.weather_url);
+  snprintf(hostname_cfg, sizeof hostname_cfg, "%s", cfg.hostname[0] ? cfg.hostname : "radarmash");
+  snprintf(weather_format_cfg, sizeof weather_format_cfg, "%s", cfg.weather_format);
+  snprintf(weather_auth_cfg, sizeof weather_auth_cfg, "%s", cfg.weather_auth);
+  snprintf(weather_key_cfg, sizeof weather_key_cfg, "%s", cfg.weather_key);
+  uint32_t wh = 2166136261u;
+  for (const char *p = weather_url_cfg; *p; p++) wh = (wh ^ (uint8_t)*p) * 16777619u;
+  for (const char *p = weather_format_cfg; *p; p++) wh = (wh ^ (uint8_t)*p) * 16777619u;
+  for (const char *p = weather_auth_cfg; *p; p++) wh = (wh ^ (uint8_t)*p) * 16777619u;
+  for (const char *p = weather_key_cfg; *p; p++) wh = (wh ^ (uint8_t)*p) * 16777619u;
+  weather_cfg_hash = wh;
+  if (strcmp(ntp_primary_cfg, cfg.ntp_primary) != 0 || strcmp(ntp_secondary_cfg, cfg.ntp_secondary) != 0) {
+    snprintf(ntp_primary_cfg, sizeof ntp_primary_cfg, "%s", cfg.ntp_primary);
+    snprintf(ntp_secondary_cfg, sizeof ntp_secondary_cfg, "%s", cfg.ntp_secondary);
+    ntp_reconfig_needed = true;
+  }
+  rain_layer_cfg = cfg.rain_layer; rain_opacity_cfg = cfg.rain_opacity;
+  ota_auto_check_cfg = cfg.ota_auto_check;
   page_cycle_s = cfg.page_cycle_s;
   radar.pages = &pages;
   bool was_live = live_mode, moved = radar.home_lat != cfg.home_lat || radar.home_lon != cfg.home_lon;
@@ -1460,7 +1984,12 @@ static void applyConfig() {                         // caller holds the lock (or
   radar.range_km = cfg.range_km;
   refresh_s = cfg.refresh_s; include_ground = cfg.include_ground; verify_certs = cfg.verify_certs;
   feed_url = cfg.feed_url;                          // (also undoes any automatic swap to the other feed)
+  snprintf(feed_proto_cfg, sizeof feed_proto_cfg, "%s", cfg.feed_proto);
+  snprintf(feed_auth_cfg, sizeof feed_auth_cfg, "%s", cfg.feed_auth);
+  snprintf(feed_key_cfg, sizeof feed_key_cfg, "%s", cfg.feed_key);
+  if (map_url != cfg.map_url || strcmp(map_key_cfg, cfg.map_key) != 0) raw_tiles_dirty = true;
   map_url = cfg.map_url;
+  snprintf(map_key_cfg, sizeof map_key_cfg, "%s", cfg.map_key);
   if (logo_url != cfg.logo_url) { logo_url = cfg.logo_url; device_logos.forgetAll(); }   // a different source: start again
   snprintf(map_credit, sizeof map_credit, "%s", cfg.map_credit);
   snprintf(radar.map_credit, sizeof radar.map_credit, "%s", cfg.map_credit);
@@ -1470,11 +1999,14 @@ static void applyConfig() {                         // caller holds the lock (or
 }
 // The backlight follows the setting, or the night setting when it is night. Called on a change and once a second.
 static bool night_now = false;
+static bool displaySleeping() { return cfg.brightness == 0 && !night_now && wake_until_ms == 0; }
 static void applyBacklight() {
   int clock_min; Weather wx;
   { Lock lock; clock_min = radar.clock_min; wx = pages.wx; }
   night_now = isNight(cfg.night, clock_min, wx, cfg.night_start_min, cfg.night_end_min);
-  int want = (night_now ? cfg.night_brightness : cfg.brightness) * 1023 / 100;
+  int pct = night_now ? cfg.night_brightness : cfg.brightness;
+  if (pct == 0 && wake_until_ms && (int32_t)(millis() - wake_until_ms) < 0) pct = 35;
+  int want = pct * 1023 / 100;
   if (want != brightness) setBacklight(want);
 }
 static void markDirty() { cfg_dirty = true; cfg_dirty_ms = millis(); }
@@ -1484,15 +2016,15 @@ static size_t currentConfigJson(char *buf, size_t n, bool for_saving = false) { 
   if (!watch.away) cfg.range_km = radar.range_km;        // (the range while away at an emergency is not the user's choice)
   return configToJson(cfg, buf, n, for_saving);          // only the saved copy holds the control key
 }
+static char cfg_json_buf[CONFIG_JSON_MAX];               // shared on the single loop task to keep stack headroom safe
 static void saveConfigIfDue() {
   if (!cfg_dirty || millis() - cfg_dirty_ms < 3000) return;
-  char buf[CONFIG_JSON_MAX];
   size_t n;
-  { Lock lock; n = currentConfigJson(buf, sizeof buf, true); }
+  { Lock lock; n = currentConfigJson(cfg_json_buf, sizeof cfg_json_buf, true); }
   static uint32_t saved_sum = 0;                         // nothing changed (a page switch, say): spare the flash a write
   uint32_t sum = 2166136261u;
-  for (size_t i = 0; i < n; i++) sum = (sum ^ (uint8_t)buf[i]) * 16777619u;
-  if (n && sum != saved_sum) { prefs.putString("config", buf); saved_sum = sum; }
+  for (size_t i = 0; i < n; i++) sum = (sum ^ (uint8_t)cfg_json_buf[i]) * 16777619u;
+  if (n && sum != saved_sum) { prefs.putString("config", cfg_json_buf); saved_sum = sum; }
   cfg_dirty = false;
 }
 static void loadConfig() {
@@ -1611,60 +2143,92 @@ static void hStatus() {
   char net[33] = "", net_esc[80];
   savedWifi(net);
   jsonEscape(net, net_esc, sizeof net_esc);
-  Lock lock;
-  String j = "{\"device\":true,\"version\":\"" FW_VERSION "\"";
-  j += ",\"confirmed\":" + String(confirmed() ? "true" : "false");
-  j += ",\"live\":" + String(live_mode ? "true" : "false") + ",\"aircraft\":" + String(radar.count);
-  j += ",\"feed_age_s\":" + String(feed_ok_ms ? (long)((millis() - feed_ok_ms) / 1000) : -1L) + ",\"feed_error\":\"\"";
-  j += ",\"map_missing\":" + String(map_missing < 0 ? 0 : map_missing) + ",\"range_km\":" + String((int)radar.range_km) + ",\"fps\":" + String(fps);
-  j += ",\"running\":\"" + String(running_p->label) + "\",\"running_state\":" + String(runningState());
-  j += ",\"boot\":\"" + String(b ? b->label : "?") + "\",\"other\":\"" + String(other_p ? other_p->label : "none") + "\",\"arm_err\":" + String((int)arm_err);
-  j += ",\"frame_ms\":" + String(frame_ms) + ",\"frames\":" + String(frames) + ",\"brightness\":" + String(brightness);
-  j += ",\"feed_count\":" + String(feed_count) + ",\"feed_errors\":" + String(feed_errors) + ",\"lookups\":" + String(lookups) + ",\"second_opinions\":" + String(second_opinions) + ",\"routes_rejected\":" + String(routes_rejected);
-  j += ",\"home_set\":" + String(cfg.home_set ? "true" : "false") + ",\"wifi_saved\":" + String(known.count ? "true" : "false");
-  j += ",\"wifi\":\"" + String(WiFi.status() == WL_CONNECTED ? net_esc : "") + "\",\"portal\":" + String(portal ? "true" : "false") + ",\"ap\":\"" + String(ap_name) + "\"";
-  j += ",\"map\":" + String(radar.map ? "true" : "false") + ",\"map_zoom\":" + String(map_front ? map_front->zoom : -1);
-  j += ",\"map_tiles\":" + String(map_tiles_fetched) + ",\"map_tile_failures\":" + String(map_tiles_failed) + ",\"map_decode_failures\":" + String(map_decode_failed);
-  j += ",\"time_set\":" + String(time(nullptr) > 1700000000 ? "true" : "false") + ",\"verify_certs\":" + String(verify_certs ? "true" : "false");
-  j += ",\"links_opened\":" + String(links_opened) + ",\"links_reused\":" + String(links_reused);
-  j += ",\"fail_code\":" + String(fail_code) + ",\"fail_age_s\":" + String(fail_ms ? (int)((millis() - fail_ms) / 1000) : -1);
-  j += ",\"logos\":" + String(logos_loaded) + ",\"logos_missing\":" + String(logos_missing);
-  j += ",\"fs\":" + String(fs_ok ? "true" : "false") + ",\"cache_files\":" + String(cache_files) + ",\"cache_kb\":" + String(cache_bytes / 1024) + ",\"cache_hits\":" + String(cache_hits);
-  j += ",\"cache_writes\":" + String(cache_writes) + ",\"cache_evictions\":" + String(cache_evictions) + ",\"fs_free_kb\":" + String(fs_ok ? (unsigned)(fs_free_bytes / 1024) : 0);
-  j += ",\"emergency\":\"" + String(watch.have ? watch.target.callsign : "") + "\",\"away\":" + String(watch.away ? "true" : "false") + ",\"watch_polls\":" + String(watch_polls) + ",\"why_home\":\"" + String(watch.why_home) + "\"";
-  j += ",\"page\":\"" + String(pageName((Page)radar.page)) + "\",\"night\":" + String(night_now ? "true" : "false") + ",\"weather\":" + String(pages.wx.have ? "true" : "false") +
-       ",\"weather_fetches\":" + String(weather_fetches) + ",\"sightings\":" + String(pages.seen.n) + ",\"key_set\":" + String(api_key_now[0] ? "true" : "false");
-  j += ",\"zone_min\":" + String(zone_known ? zone_min : -9999);
-  j += ",\"flash_quad\":" + String(flash_mode::fourWire() ? "true" : "false");
-  j += ",\"panel_err\":" + String((int)panel_err) + ",\"cache\":" + String(radar.cache ? "true" : "false");
-  j += ",\"psram\":" + String(psramOk() ? "true" : "false") + ",\"psram_free\":" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-  j += ",\"reset_reason\":" + String((int)esp_reset_reason()) + ",\"uptime_ms\":" + String(millis());
-  j += ",\"heap\":" + String(ESP.getFreeHeap()) + ",\"heap_min\":" + String(ESP.getMinFreeHeap());
-  j += ",\"heap_block\":" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) + ",\"rssi\":" + String(WiFi.RSSI()) + "}";
-  server.send(200, "application/json", j);
+  static char *status_buf = nullptr;
+  if (!status_buf) status_buf = (char *)heap_caps_malloc(2560, psramOk() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_DEFAULT);
+  if (!status_buf) { server.send(500, "application/json", "{\"error\":\"oom\"}"); return; }
+  const bool is_wifi = (WiFi.status() == WL_CONNECTED);
+  const bool time_ok = (time(nullptr) > 1700000000);
+  const char *ntp_st = !is_wifi ? "offline" : time_ok ? "synced" : "syncing";
+  const uint32_t now = millis();
+  int len = 0;
+  {
+    Lock lock;
+    len = snprintf(status_buf, 2560,
+      "{\"device\":true,\"version\":\"" FW_VERSION "\""
+      ",\"confirmed\":%s,\"live\":%s,\"aircraft\":%d"
+      ",\"feed_age_s\":%ld,\"feed_error\":\"\""
+      ",\"map_missing\":%d,\"range_km\":%d,\"fps\":%lu"
+      ",\"running\":\"%s\",\"running_state\":%d"
+      ",\"boot\":\"%s\",\"other\":\"%s\",\"arm_err\":%d"
+      ",\"frame_ms\":%lu,\"frames\":%lu,\"brightness\":%d"
+      ",\"feed_count\":%d,\"feed_errors\":%d,\"feed_mode\":\"%s\",\"feed_proto\":\"%s\",\"feed_auth\":\"%s\""
+      ",\"feed_key_set\":%s,\"map_key_set\":%s,\"stream_active\":%s,\"feed_events\":%lu"
+      ",\"lookups\":%d,\"second_opinions\":%d,\"routes_rejected\":%d"
+      ",\"home_set\":%s,\"wifi_saved\":%s,\"wifi\":\"%s\",\"portal\":%s,\"ap\":\"%s\""
+      ",\"map\":%s,\"map_zoom\":%d,\"map_tiles\":%d,\"map_tile_failures\":%d,\"map_decode_failures\":%d"
+      ",\"time_set\":%s,\"verify_certs\":%s"
+      ",\"ntp_state\":\"%s\",\"ntp_last_sync\":%lld,\"ntp_primary\":\"%s\",\"ntp_secondary\":\"%s\""
+      ",\"weather_key_set\":%s,\"hostname\":\"%s\""
+      ",\"rain_ready\":%s,\"rain_ts\":%lld,\"sleeping\":%s"
+      ",\"ota_auto_check\":%s,\"ota_update_avail\":%s,\"ota_latest\":\"%s\",\"ota_check_status\":\"%s\",\"ota_release_url\":\"%s\""
+      ",\"links_opened\":%d,\"links_reused\":%d,\"fail_code\":%d,\"fail_age_s\":%d"
+      ",\"logos\":%d,\"logos_missing\":%d"
+      ",\"fs\":%s,\"cache_files\":%d,\"cache_kb\":%lu,\"cache_hits\":%d,\"cache_writes\":%d,\"cache_evictions\":%d,\"fs_free_kb\":%lu"
+      ",\"emergency\":\"%s\",\"away\":%s,\"watch_polls\":%d,\"why_home\":\"%s\""
+      ",\"page\":\"%s\",\"page_rot_paused\":%s,\"page_elapsed_s\":%lu"
+      ",\"night\":%s,\"weather\":%s,\"weather_fetches\":%d,\"sightings\":%d,\"key_set\":%s"
+      ",\"zone_min\":%d,\"flash_quad\":%s,\"panel_err\":%d,\"cache\":%s"
+      ",\"psram\":%s,\"psram_free\":%lu,\"reset_reason\":%d,\"uptime_ms\":%lu"
+      ",\"heap\":%lu,\"heap_min\":%lu,\"heap_block\":%lu,\"rssi\":%d}",
+      confirmed() ? "true" : "false", live_mode ? "true" : "false", radar.count,
+      feed_ok_ms ? (long)((now - feed_ok_ms) / 1000) : -1L,
+      map_missing < 0 ? 0 : map_missing, (int)radar.range_km, (unsigned long)fps,
+      running_p ? running_p->label : "?", runningState(),
+      b ? b->label : "?", other_p ? other_p->label : "none", (int)arm_err,
+      (unsigned long)frame_ms, (unsigned long)frames, brightness,
+      feed_count, feed_errors, feed_is_sse ? "sse" : "poll", feed_proto_cfg, feed_auth_cfg,
+      feed_key_cfg[0] ? "true" : "false", map_key_cfg[0] ? "true" : "false", feed_is_sse ? "true" : "false", (unsigned long)sse_events,
+      lookups, second_opinions, routes_rejected,
+      cfg.home_set ? "true" : "false", known.count ? "true" : "false", is_wifi ? net_esc : "", portal ? "true" : "false", ap_name,
+      radar.map ? "true" : "false", map_front ? map_front->zoom : -1, map_tiles_fetched, map_tiles_failed, map_decode_failed,
+      time_ok ? "true" : "false", verify_certs ? "true" : "false",
+      ntp_st, (long long)ntp_last_sync, ntp_primary_cfg, ntp_secondary_cfg,
+      weather_key_cfg[0] ? "true" : "false", hostname_cfg,
+      rain_path[0] ? "true" : "false", (long long)rain_ts, displaySleeping() ? "true" : "false",
+      ota_auto_check_cfg ? "true" : "false", ota_update_avail ? "true" : "false", ota_latest, ota_check_status, ota_release_url,
+      links_opened, links_reused, fail_code, fail_ms ? (int)((now - fail_ms) / 1000) : -1,
+      logos_loaded, logos_missing,
+      fs_ok ? "true" : "false", cache_files, (unsigned long)(cache_bytes / 1024), cache_hits, cache_writes, cache_evictions, fs_ok ? (unsigned long)(fs_free_bytes / 1024) : 0UL,
+      watch.have ? watch.target.callsign : "", watch.away ? "true" : "false", watch_polls, watch.why_home,
+      pageName((Page)radar.page), radar.rot_btn_paused ? "true" : "false", (unsigned long)radar.page_elapsed_s,
+      night_now ? "true" : "false", pages.wx.have ? "true" : "false", weather_fetches, pages.seen.n, api_key_now[0] ? "true" : "false",
+      zone_known ? zone_min : -9999, flash_mode::fourWire() ? "true" : "false", (int)panel_err, radar.cache ? "true" : "false",
+      psramOk() ? "true" : "false", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (int)esp_reset_reason(), (unsigned long)now,
+      (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(), (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (int)WiFi.RSSI());
+  }
+  if (len < 0 || (size_t)len >= 2560) { server.send(500, "application/json", "{\"error\":\"status overflow\"}"); return; }
+  server.send(200, "application/json", status_buf);
 }
 
 static void hSettingsGet() {
-  char buf[CONFIG_JSON_MAX];
-  { Lock lock; currentConfigJson(buf, sizeof buf); }
-  server.send(200, "application/json", buf);
+  { Lock lock; currentConfigJson(cfg_json_buf, sizeof cfg_json_buf); }
+  server.send(200, "application/json", cfg_json_buf);
 }
 static void hSettingsPost() {
   touch();
   String body = server.arg("plain");
-  char buf[CONFIG_JSON_MAX];
   bool good;
   {
     Lock lock;
     cfg.set = radar.set;
     if (!watch.away) cfg.range_km = radar.range_km;
     good = configFromJson(body.c_str(), body.length(), cfg);
-    if (good) { applyConfig(); currentConfigJson(buf, sizeof buf); }
+    if (good) { applyConfig(); currentConfigJson(cfg_json_buf, sizeof cfg_json_buf); }
   }
   if (!good) { server.send(400, "application/json", "{\"error\":\"not JSON\"}"); return; }
   applyBacklight();
   markDirty();
-  server.send(200, "application/json", buf);
+  server.send(200, "application/json", cfg_json_buf);
 }
 static void hFonts() { char b[600]; fontsJson(b, sizeof b); server.send(200, "application/json", b); }
 static void hPress() { touch(); { Lock lock; doPress(Press::Short, radar, watch, millis()); } ok(); }
@@ -1680,6 +2244,62 @@ static void startAlertTest() {
   watch.comeHome(radar, "test"); watch = Watch(); watch.found(&a, 1); watch_test_until = (millis() + 180000UL) | 1;
 }
 static void hAlertTest() { touch(); startAlertTest(); ok(); }
+static void hAlertPreview() {
+  touch();
+  String kind = server.arg("kind");
+  if (kind == "jumbo") { Lock lock; visitors.say("JUMBO A388", "EMIRATES EK001 FL380", millis(), 8000); ok(); return; }
+  if (kind == "heli") { Lock lock; visitors.say("HELICOPTERO EC35", "SAMU 1200ft 110kt", millis(), 8000); ok(); return; }
+  if (kind == "watch") { Lock lock; visitors.say("ALERTA BAW123", "B77W 18km NE FL350", millis(), 8000); ok(); return; }
+  startAlertTest(); ok();
+}
+static void hNtpSync() {
+  touch();
+  uint32_t now = millis();
+  if (ntp_sync_req_ms && now - ntp_sync_req_ms < 10000UL) { server.send(429, "application/json", "{\"error\":\"wait 10s\"}"); return; }
+  if (WiFi.status() != WL_CONNECTED) { server.send(409, "application/json", "{\"error\":\"offline\"}"); return; }
+  ntp_sync_req_ms = now | 1;
+  configTime(0, 0, ntp_primary_cfg[0] ? ntp_primary_cfg : "pool.ntp.org", ntp_secondary_cfg[0] ? ntp_secondary_cfg : nullptr);
+  ok();
+}
+static void hWake() { touch(); wake_until_ms = (millis() + 5UL * 60UL * 1000UL) | 1; applyBacklight(); ok(); }
+static void hShowQr() {
+  touch();
+  String ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String(AP_IP);
+  Lock lock;
+  snprintf(radar.qr_url, sizeof radar.qr_url, "http://%s/", ip.c_str());
+  qr_until_ms = (millis() + 20000UL) | 1;
+  ok();
+}
+static void hOtaCheck() {
+  touch();
+  bool okr = otaCheckRemote();
+  String j = String("{\"ok\":") + (okr ? "true" : "false") + ",\"current\":\"" FW_VERSION "\",\"latest\":\"" + ota_latest +
+             "\",\"update_available\":" + (ota_update_avail ? "true" : "false") + ",\"status\":\"" + ota_check_status +
+             "\",\"url\":\"" + ota_release_url + "\"}";
+  server.send(okr ? 200 : 502, "application/json", j);
+}
+static void hFactoryReset() {
+  touch();
+  prefs.clear();
+  wifi_config_t none = {};
+  rememberWifi(none); storeKnown(SavedNetworks());
+  server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+  delay(200);
+  ESP.restart();
+}
+static void hI18n() {
+  String lang = server.arg("lang");
+  const uint8_t *gz = nullptr; size_t sz = 0;
+  bool found = findI18nGz(lang.c_str(), gz, sz);
+  if (!found) { lang = "en"; findI18nGz("en", gz, sz); }
+  if (!gz || !sz) { server.send(404, "application/json", "{}"); return; }
+  String etag = String("\"" FW_VERSION "-") + lang + "\"";
+  server.sendHeader("ETag", etag);
+  server.sendHeader("Cache-Control", "no-cache");
+  if (server.header("If-None-Match") == etag) { server.send(304, "text/plain", ""); return; }
+  server.sendHeader("Content-Encoding", "gzip");
+  server.send_P(200, "application/json; charset=utf-8", (const char *)gz, sz);
+}
 
 // One-line control for other things on the network: /api/do?page=weather&brightness=40 (GET, POST or PUT). Each
 // name=value is carried out in turn; the first that makes no sense stops it. See core/control.h for the names.
@@ -1793,7 +2413,7 @@ static void hReboot() {
   cfg_dirty_ms = 0; saveConfigIfDue();                // do not lose a change made a moment ago
   delay(300); ESP.restart();
 }
-static void hUi() { server.send_P(200, "text/html", ADMIN_HTML); }
+static void hUi() { sendHtmlGz(ADMIN_HTML_GZ, ADMIN_HTML_GZ_LEN); }
 
 void setup() {
   glyph_alloc = [](size_t n) { return psramOk() ? heap_caps_malloc(n, MALLOC_CAP_SPIRAM) : nullptr; };   // else the font as stored
@@ -1808,6 +2428,7 @@ void setup() {
   radar.logos = &device_logos;
   cacheSetup();
   loadConfig();                                                // saved settings, before anything is drawn
+  radar.page = cfg.set.start_page < (int)Page::Count ? cfg.set.start_page : 0;
   if (psramOk()) {                                             // with the external memory, keep the still background ready
     void *mem = heap_caps_malloc(sizeof(ScopeCache), MALLOC_CAP_SPIRAM);
     if (mem) radar.cache = new (mem) ScopeCache();
@@ -1824,7 +2445,7 @@ void setup() {
   panelInit(cold);
 
   WiFi.mode(WIFI_STA);
-  WiFi.setHostname("radarmash");
+  WiFi.setHostname(hostname_cfg[0] ? hostname_cfg : "radarmash");
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);                         // (WiFi.macAddress() reads zeros this early)
   snprintf(ap_name, sizeof ap_name, "RadarMASH-%02X%02X", mac[4], mac[5]);
@@ -1840,7 +2461,8 @@ void setup() {
   free_q = xQueueCreate(STRIPS, sizeof(uint8_t)); work_q = xQueueCreate(STRIPS, sizeof(StripJob));
   for (uint8_t i = 0; i < STRIPS; i++) xQueueSend(free_q, &i, 0);
   xTaskCreatePinnedToCore(senderTask, "send", 4096, nullptr, 1, nullptr, 0);   // same priority as the feed task, so they share the core
-  snprintf(boot_note, sizeof boot_note, have_wifi ? "joining Wi-Fi" : "starting");
+  snprintf(boot_note, sizeof boot_note, have_wifi ? (radar.set.lang == Lang::PtBr ? "conectando Wi-Fi" : radar.set.lang == Lang::Es ? "conectando Wi-Fi" : "joining Wi-Fi")
+                                                   : (radar.set.lang == Lang::PtBr ? "iniciando" : radar.set.lang == Lang::Es ? "iniciando" : "starting"));
   drawFrame(!live_mode);
   ledcAttach(PIN_BL, 20000, 10); setBacklight(brightness);   // the light is off until driven: nothing else turns it on after a cold start
 
@@ -1868,7 +2490,7 @@ void setup() {
 
   // Anything arriving over the open setup hotspot is sent to the Wi-Fi page; only that page's own calls get through.
   server.addMiddleware([](WebServer &s, Middleware::Callback next) -> bool {
-    if (!viaSetupAp() || s.uri() == "/wifi" || s.uri().startsWith("/api/wifi")) return next();
+    if (!viaSetupAp() || s.uri() == "/wifi" || s.uri() == "/api/i18n" || s.uri().startsWith("/api/wifi")) return next();
     s.sendHeader("Location", "http://" AP_IP "/wifi");
     s.send(302, "text/plain", "");
     return true;
@@ -1882,7 +2504,7 @@ void setup() {
   // up, or a radar that has lost its network could not be given a new one.
   #define KEYED(h) ([]() { if (allowed()) h(); })
   #define KEYED_UNLESS_SETUP(h) ([]() { if (portal || allowed()) h(); })
-  static const char *KEY_HEADER[] = {"X-Key"};
+  static const char *KEY_HEADER[] = {"X-Key", "If-None-Match"};
   server.collectHeaders(KEY_HEADER, 1);
   server.on("/wifi", hWifiPage);
   server.on("/api/wifi/scan", KEYED_UNLESS_SETUP(hWifiScan));
@@ -1902,6 +2524,13 @@ void setup() {
   server.on("/api/settings", HTTP_POST, KEYED(hSettingsPost));
   server.on("/api/fonts", hFonts);
   server.on("/api/do", KEYED(hDo));                    // any method: GET for a Stream Deck, PUT or POST for the tidy-minded
+  server.on("/api/i18n", HTTP_GET, hI18n);
+  server.on("/api/ntp/sync", HTTP_POST, KEYED(hNtpSync));
+  server.on("/api/wake", HTTP_POST, KEYED(hWake));
+  server.on("/api/show-qr", HTTP_POST, KEYED(hShowQr));
+  server.on("/api/ota/check", HTTP_POST, KEYED(hOtaCheck));
+  server.on("/api/factory-reset", HTTP_POST, KEYED(hFactoryReset));
+  server.on("/api/alert-preview", HTTP_POST, KEYED(hAlertPreview));
   server.on("/api/press", HTTP_POST, KEYED(hPress));
   server.on("/api/double", HTTP_POST, KEYED(hDouble));
   server.on("/api/hold", HTTP_POST, KEYED(hHold));
@@ -1934,18 +2563,22 @@ void loop() {
 
   const bool held = digitalRead(PIN_BTN) == LOW;             // active low
   static bool was_held = false;
-  if (held != was_held) { was_held = held; last_activity_ms = now; }
+  if (held != was_held) { was_held = held; last_activity_ms = now; if (held && qr_until_ms) { Lock lock; qr_until_ms = 0; radar.qr_url[0] = 0; } if (held && cfg.brightness == 0) wake_until_ms = (now + 5UL * 60UL * 1000UL) | 1; }
   Press press = button.feed(held, now);
   if (press == Press::Reset) {                               // five quick presses: forget the control key
     Lock lock;
     cfg.api_key[0] = 0; api_key_now[0] = 0;
-    visitors.say("Control key", "removed", now, 6000);
+    visitors.say(radar.set.lang == Lang::PtBr ? "Chave controle" : radar.set.lang == Lang::Es ? "Clave control" : "Control key",
+                 radar.set.lang == Lang::PtBr ? "removida" : radar.set.lang == Lang::Es ? "eliminada" : "removed", now, 6000);
     markDirty();
   } else if (press != Press::None) {
     { Lock lock; doPress(press, radar, watch, now); }
     if (press == Press::Long) markDirty();                   // the range is a setting
   }
-  if (button.heldMs(now) > 8000) { snprintf(boot_note, sizeof boot_note, "back to other firmware"); drawFrame(!live_mode); delay(150); goHome(); }
+  if (button.heldMs(now) > 8000) {
+    snprintf(boot_note, sizeof boot_note, "%s", radar.set.lang == Lang::PtBr ? "voltando p/ outro fw" : radar.set.lang == Lang::Es ? "volviendo a otro fw" : "back to other firmware");
+    drawFrame(!live_mode); delay(150); goHome();
+  }
 
   drawFrame(!live_mode);
   if (still) delay(5);                                       // no sense racing round, keeping the feed from the radar lock

@@ -1,6 +1,7 @@
 // RadarMASH - open firmware for the GeekMagic Radar 360.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../core/radar.h"
+#include "../core/pages.h"
 #include "test.h"
 #include <math.h>
 #include <stdlib.h>
@@ -628,8 +629,8 @@ TEST(drawing_only_what_changed_gives_the_same_picture) {
     on = was; run(4, 33);
   }
   CHECK(bad == 0);
-  for (int f = 0; f < FONT_COUNT; f++) { r->set.font = (uint8_t)f; r->clock_min = (int16_t)(600 + f); run(8, 47); }
-  setFont(0); r->set.font = 0;
+  for (int f = 0; f < FONT_COUNT; f++) { r->set.font = (uint8_t)f; r->clock_min = (int16_t)(600 + f); r->set.clocks[0].size = (uint8_t)(10 + f * 7); r->set.clocks[0].style = (uint8_t)(f % 3); run(8, 47); }
+  setFont(0); r->set.font = 0; r->set.clocks[0].size = 16; r->set.clocks[0].style = 0;
   CHECK(bad == 0);
   r->logos = &logos; r->set.card = true; run(40, 33);
   for (int i = 0; i < LOGO_SIZE * LOGO_SIZE; i++) logo->px[i] ^= 0xFFFF;   // another logo in the same memory
@@ -649,4 +650,299 @@ TEST(drawing_only_what_changed_gives_the_same_picture) {
   r->set.sweep = true;
   screen.frame(*r); screen.frame(*r);
   CHECK(screen.drawn == 0);                               // nothing moved: nothing drawn
+}
+
+TEST(tag_always_stays_inside_scope) {
+  std::unique_ptr<Logo> logo(new Logo());
+  for (int i = 0; i < LOGO_SIZE * LOGO_SIZE; i++) { logo->px[i] = rgb(200, 40, 40); logo->alpha[i] = 255; }
+  struct OneLogo : LogoSource { const Logo *l; const Logo *logo(const char *) override { return l; } } logos;
+  logos.l = logo.get();
+  const Color sel_col = rgb(255, 240, 80);
+  const float kx = 111.32f * cosf(51.0f * 3.14159265f / 180.0f);
+  // 8 rim positions including bottom-center-right (east=12km, north=-33km at range=40km)
+  const float pts[8][2] = {{12, -33}, {-12, -33}, {34, -10}, {-34, -10}, {34, 10}, {-34, 10}, {12, 33}, {-12, 33}};
+  for (int with_logo = 0; with_logo < 2; with_logo++) {
+    for (int i = 0; i < 8; i++) {
+      auto r = blankRadar();
+      r->set.sweep = false; r->set.rings = false; r->set.labels = false; r->set.trails = false;
+      r->set.clocks[0].enabled = false; r->set.tag = true; r->set.tag_route = true; r->set.tag_type = true;
+      r->set.tag_level = true; r->set.tag_speed = true; r->set.logos = with_logo != 0;
+      if (with_logo) r->logos = &logos;
+      r->range_km = 40;
+      r->count = 1; r->selected = 0;
+      Aircraft &a = r->ac[0];
+      snprintf(a.hex, sizeof a.hex, "E48ABC");
+      snprintf(a.callsign, sizeof a.callsign, "TAM3456X");
+      snprintf(a.airline_icao, sizeof a.airline_icao, "TAM");
+      snprintf(a.origin, sizeof a.origin, "SBSP");
+      snprintf(a.dest, sizeof a.dest, "SBRJ");
+      snprintf(a.type, sizeof a.type, "A320");
+      a.alt_ft = 35000; a.speed_kt = 450; a.track_deg = 120;
+      a.lat = r->home_lat + pts[i][1] / 110.57;
+      a.lon = r->home_lon + pts[i][0] / kx;
+      Pixels px = renderWhole(*r);
+      int outside_sel = 0, inside_sel = 0;
+      for (int y = 0; y < SCREEN_H; y++) {
+        for (int x = 0; x < SCREEN_W; x++) {
+          if (px[(size_t)y * SCREEN_W + x] != sel_col) continue;
+          const float d = hypotf((float)x - CENTRE, (float)y - CENTRE);
+          if (d > RADAR_RADIUS - 2.0f) outside_sel++;
+          else inside_sel++;
+        }
+      }
+      CHECK(inside_sel > 40);
+      CHECK(outside_sel == 0);
+    }
+  }
+}
+
+TEST(tag_dodges_clock_when_card_avoid_clock_is_on) {
+  auto r = blankRadar();
+  r->set.sweep = false; r->set.rings = false; r->set.labels = false; r->set.trails = false;
+  r->set.tag = true; r->set.tag_route = true; r->set.tag_type = true; r->set.tag_level = true;
+  r->set.card_avoid_clock = true;
+  r->clock_min = 12 * 60 + 30;
+  r->set.clocks[0] = ClockCfg{true, 20, 230, 170, 0, 0x00FF88, 0x112233};
+  r->count = 1; r->selected = 0;
+  Aircraft &a = r->ac[0];
+  snprintf(a.hex, sizeof a.hex, "E48DEF");
+  snprintf(a.callsign, sizeof a.callsign, "GLO1234");
+  snprintf(a.origin, sizeof a.origin, "SBGR");
+  snprintf(a.dest, sizeof a.dest, "SBRJ");
+  snprintf(a.type, sizeof a.type, "B738");
+  a.alt_ft = 28000; a.track_deg = 90;
+  a.lat = r->home_lat; a.lon = r->home_lon;
+  Pixels px = renderWhole(*r);
+  const Color clk_fg = rgb(0x00, 0xFF, 0x88), sel_col = rgb(255, 240, 80);
+  // Clock text around (230, 170) stays visible and no tag border overlaps the clock region.
+  int clk_px = 0, tag_px = 0, overlap_px = 0;
+  for (int y = 0; y < SCREEN_H; y++)
+    for (int x = 0; x < SCREEN_W; x++) {
+      const Color col = px[(size_t)y * SCREEN_W + x];
+      if (col == clk_fg) clk_px++;
+      if (col == sel_col) {
+        tag_px++;
+        if (x >= 200 && x <= 260 && y >= 170 && y <= 194) overlap_px++;
+      }
+    }
+  CHECK(clk_px > 20 && tag_px > 40 && overlap_px == 0);
+}
+
+TEST(trail_bounds_fade_and_clears_cleanly) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->home_lat = 51.50722; r->home_lon = -0.12750; r->range_km = 160;
+  r->set.rings = false; r->set.sweep = true; r->set.sweep_glow = 50;
+  r->set.trails = true; r->set.fade = true; r->set.tag = true; r->set.labels = true;
+  r->set.clocks[0] = ClockCfg{true, 40, 180, 301, 2, 0x8CFFBE, 0x000E08};
+  r->clock_min = 12 * 60 + 30;
+  r->cache = cache.get();
+  Screen screen;
+  const double kx = kmPerDegLon(*r);
+  // Simulate 160 s of SSE 1 s updates for an airliner flying due east at ~0.215 km/s, 25 km north of centre.
+  int bad = 0;
+  for (int sec = 0; sec <= 160; sec++) {
+    Aircraft f;
+    snprintf(f.hex, sizeof f.hex, "0c4356");
+    snprintf(f.callsign, sizeof f.callsign, "DWI6086");
+    f.lat = r->home_lat + 25.0 / KM_PER_DEG_LAT;
+    f.lon = r->home_lon + (-30.0 + sec * 0.215) / kx;
+    f.track_deg = 90; f.speed_kt = 418; f.alt_ft = 34000;
+    r->update(&f, 1, 1000u + (uint32_t)sec * 1000u);
+    r->selected = 0;
+    r->tick(1000u + (uint32_t)sec * 1000u);
+    screen.frame(*r);
+    if (screen.shown != renderWhole(*r)) bad++;
+  }
+  CHECK(bad == 0);
+  CHECK(r->ac[0].trail_len >= 8 && r->ac[0].trail_len <= TRAIL_POINTS);
+  // Trail spacing must be >= ~1.8 km at 160 km range (no solid stacked 3-px blob).
+  if (r->ac[0].trail_len >= 3) {
+    double step_km = hypot((r->ac[0].trail_lon[1] - r->ac[0].trail_lon[2]) * kx, (r->ac[0].trail_lat[1] - r->ac[0].trail_lat[2]) * KM_PER_DEG_LAT);
+    CHECK(step_km >= 1.8 && step_km <= 3.0);
+  }
+  // Measure fading brightness along the trail (with sweep off so only trail alpha contributes).
+  r->set.sweep = false; r->set.tag = false; r->set.labels = false; r->set.clocks[0].enabled = false;
+  r->tick(161000u);
+  screen.frame(*r);
+  CHECK(screen.shown == renderWhole(*r));
+  float ax, ay, t0x, t0y, tox, toy;
+  // Compare unobstructed trail pixels outside the 17-px selection ring (trail[9] vs oldest trail[15]).
+  r->project(r->ac[0], ax, ay);
+  r->toScreen(r->ac[0].trail_lat[9], r->ac[0].trail_lon[9], t0x, t0y);
+  const int last = r->ac[0].trail_len - 1;
+  r->toScreen(r->ac[0].trail_lat[last], r->ac[0].trail_lon[last], tox, toy);
+  auto maxLuma = [&](int cx, int cy) {
+    int best = 0;
+    for (int dy = -1; dy <= 1; dy++)
+      for (int dx = -1; dx <= 1; dx++) {
+        Color col = screen.shown[(size_t)(cy + dy) * SCREEN_W + (cx + dx)];
+        int l = ((col >> 11) << 3) + (((col >> 5) & 63) << 2) + ((col & 31) << 3);
+        if (l > best) best = l;
+      }
+    return best;
+  };
+  CHECK(maxLuma((int)t0x, (int)t0y) > maxLuma((int)tox, (int)toy));
+  // Turning trails off must clear every trail pixel immediately on the next CellPlan frame.
+  r->set.trails = false;
+  screen.frame(*r);
+  CHECK(screen.shown == renderWhole(*r));
+  int leftover = 0;
+  for (int x = (int)tox - 2; x <= (int)ax - 21; x++) {
+    Color col = screen.shown[(size_t)((int)ay) * SCREEN_W + x];
+    if ((col >> 11) > 10) leftover++;
+  }
+  CHECK(leftover == 0);
+}
+
+TEST(slow_aircraft_sse_still_builds_fading_trail) {
+  auto r = blankRadar();
+  r->home_lat = 51.50722; r->home_lon = -0.12750; r->range_km = 160;
+  for (int sec = 0; sec <= 120; sec++) {
+    Aircraft f;
+    snprintf(f.hex, sizeof f.hex, "e4a163");
+    snprintf(f.callsign, sizeof f.callsign, "PPJPS");
+    f.lat = r->home_lat + (-5.0 + sec * 0.052) / KM_PER_DEG_LAT;
+    f.lon = r->home_lon;
+    f.track_deg = 0; f.speed_kt = 102; f.alt_ft = 2800;
+    r->update(&f, 1, 1000u + (uint32_t)sec * 1000u);
+  }
+  CHECK(r->ac[0].trail_len >= 3 && r->ac[0].trail_len <= TRAIL_POINTS);
+  // Still aircraft must not add extra trail points.
+  int before = r->ac[0].trail_len;
+  Aircraft still = r->ac[0];
+  r->update(&still, 1, 130000u);
+  CHECK(r->ac[0].trail_len == before);
+}
+
+TEST(large_card_avoids_clock) {
+  auto r = blankRadar();
+  r->set.sweep = false; r->set.rings = false; r->set.labels = false; r->set.trails = false;
+  r->set.tag = false; r->set.card = true; r->set.card_avoid_clock = true;
+  r->clock_min = 14 * 60 + 20;
+  r->count = 1; r->selected = 0;
+  place(*r, 0, "TST1", 0, -10);                                     // aircraft in lower half -> card normally goes top
+  r->set.clocks[0] = ClockCfg{true, 20, 180, 30, 0, 0x00FF88, 0x112233};   // clock sits at top -> card must flip to bottom
+  Pixels px = renderWhole(*r);
+  const Color fg = rgb(0x00, 0xFF, 0x88);
+  int top_clk = 0;
+  for (int y = 25; y < 60; y++)
+    for (int x = 140; x < 220; x++) if (px[(size_t)y * SCREEN_W + x] == fg) top_clk++;
+  CHECK(top_clk > 15);
+  // Route cyan text must appear in the bottom half (y > 208), not top half (y < 152).
+  const Color route_col = rgb(120, 220, 255);
+  int top_route = 0, bot_route = 0;
+  for (int y = 0; y < SCREEN_H; y++)
+    for (int x = 0; x < SCREEN_W; x++)
+      if (px[(size_t)y * SCREEN_W + x] == route_col) { if (y < 152) top_route++; else if (y > 208) bot_route++; }
+  CHECK(bot_route > 20 && top_route == 0);
+}
+
+TEST(per_page_clocks_and_scaled_sizes_match_strips) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  r->clock_min = 9 * 60 + 45;
+  r->set.clocks[0] = ClockCfg{true, 10, 180, 300, 0, 0xFF0000, 0x000000};
+  r->set.clocks[1] = ClockCfg{true, 22, 180, 20, 1, 0x00FF00, 0x000000};
+  r->set.clocks[2] = ClockCfg{true, 31, 180, 160, 2, 0x0000FF, 0x111111};
+  r->set.clocks[3] = ClockCfg{false, 40, 180, 312, 0, 0xFFFF00, 0x000000};
+  PageData pd;
+  r->pages = &pd;
+  Screen screen;
+  const Color expect_fg[3] = {rgb(0xFF, 0, 0), rgb(0, 0xFF, 0), rgb(0, 0, 0xFF)};
+  for (int pg = 0; pg < 4; pg++) {
+    r->page = (uint8_t)pg;
+    r->tick(1000u + (uint32_t)pg * 100u);
+    r->prepare();
+    Pixels whole = renderWhole(*r);
+    CHECK(whole == renderInBands(*r, 40));
+    CHECK(whole == renderInBands(*r, 7));
+    screen.frame(*r);
+    CHECK(screen.shown == whole);
+    if (pg < 3) {
+      int hits = 0;
+      for (Color p : whole) if (p == expect_fg[pg]) hits++;
+      CHECK(hits > 10);
+    } else {
+      int hits = 0;
+      for (Color p : whole) if (p == rgb(0xFF, 0xFF, 0)) hits++;
+      CHECK(hits == 0);                                             // page 3 clock disabled
+    }
+  }
+  const int sizes[] = {10, 11, 13, 16, 19, 20, 24, 31, 40};
+  r->page = 0;
+  for (int f = 0; f < FONT_COUNT; f++) {
+    r->set.font = (uint8_t)f;
+    for (int sz : sizes) {
+      r->set.clocks[0] = ClockCfg{true, (uint8_t)sz, 180, 280, (uint8_t)(sz % 3), 0x8CFFBE, 0x000E08};
+      Pixels w = renderWhole(*r);
+      CHECK(w == renderInBands(*r, 40));
+      CHECK(w == renderInBands(*r, 7));
+    }
+  }
+  setFont(0);
+}
+
+TEST(clock_cache_and_translucent_outline) {
+  std::unique_ptr<ScopeCache> cache(new ScopeCache());
+  auto r = blankRadar();
+  r->cache = cache.get();
+  r->set.rings = false; r->set.sweep = true; r->set.sweep_glow = 0;
+  r->set.labels = false; r->set.trails = false;
+  r->clock_min = 0; r->clock_utc = true;                         // "00:00Z" (widest 6-char clock)
+  // Every font must fit inside CLOCK_CACHE_W x CLOCK_CACHE_H at max size 40 with outline enabled.
+  for (int f = 0; f < FONT_COUNT; f++) {
+    r->set.font = (uint8_t)f;
+    r->set.clocks[0] = ClockCfg{true, 40, 180, 290, 2, 0x8CFFBE, 0x000E08};
+    Pixels w = renderWhole(*r);
+    CHECK(r->cache->clock.valid);
+    CHECK(r->cache->clock.outline);
+    CHECK(strcmp(r->cache->clock.text, "00:00Z") == 0);
+    CHECK(w == renderInBands(*r, 40));
+    CHECK(w == renderInBands(*r, 7));
+  }
+  // Verify translucent outline preserves part of the vertical sweep line instead of punching a black hole.
+  r->set.font = 0;
+  r->clock_min = 12 * 60 + 34; r->clock_utc = false;
+  r->set.clocks[0] = ClockCfg{true, 40, 180, 280, 2, 0xFFFFFF, 0x000000};
+  r->sweep_deg = 180.0f;                                          // straight down x = 179..180
+  Pixels with_clk = renderWhole(*r);
+  r->set.clocks[0].enabled = false;
+  Pixels no_clk = renderWhole(*r);
+  int softened_sweep_px = 0;
+  for (int y = 280; y < 324; y++) {
+    for (int x = 178; x <= 181; x++) {
+      const Color before = no_clk[(size_t)y * SCREEN_W + x];
+      const Color after = with_clk[(size_t)y * SCREEN_W + x];
+      const int r_before = (before >> 11) & 31;
+      const int g_before = (before >> 5) & 63;
+      const int r_after = (after >> 11) & 31;
+      const int g_after = (after >> 5) & 63;
+      // Straight-down AA sweep from CENTRE=179.5 splits ~50/50 across x=179..180 (g_before ~33).
+      // Translucent outline (~50% black) should leave ~half of g_before instead of crushing to 0.
+      if (g_before >= 20 && r_after <= r_before && g_after >= (g_before * 35) / 100 && g_after <= (g_before * 65) / 100)
+        softened_sweep_px++;
+    }
+  }
+  CHECK(softened_sweep_px > 0);
+  // Moving clock and changing colour/style must keep exact CellPlan parity across frames.
+  Screen screen;
+  r->set.clocks[0] = ClockCfg{true, 36, 180, 280, 2, 0x8CFFBE, 0x000E08};
+  screen.frame(*r);
+  CHECK(screen.shown == renderWhole(*r));
+  r->set.clocks[0] = ClockCfg{true, 36, 165, 270, 2, 0xFFCC44, 0x102030};
+  screen.frame(*r);
+  CHECK(screen.shown == renderWhole(*r));
+  r->set.clocks[0] = ClockCfg{true, 36, 165, 270, 0, 0x8CFFBE, 0x000E08};
+  screen.frame(*r);
+  CHECK(screen.shown == renderWhole(*r));
+  r->set.clocks[0] = ClockCfg{true, 36, 165, 270, 1, 0x8CFFBE, 0x000E08};
+  screen.frame(*r);
+  CHECK(screen.shown == renderWhole(*r));
+  // Fallback without ScopeCache must still match band rendering.
+  r->cache = nullptr;
+  r->set.clocks[0] = ClockCfg{true, 28, 180, 280, 2, 0x8CFFBE, 0x000E08};
+  CHECK(renderWhole(*r) == renderInBands(*r, 40));
+  setFont(0);
 }

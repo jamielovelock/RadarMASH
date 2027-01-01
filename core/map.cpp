@@ -35,8 +35,8 @@ static inline Color restyle(Color c, MapStyle style) {
   return style == MapStyle::Green ? rgb(v / 6, v, v / 2) : rgb(v * 3 / 4, v * 13 / 16, v);
 }
 
-int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon, float range_km, MapStyle style, int detail) {
-  const int zoom = zoomForRange(home_lat, range_km, detail);
+int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon, float range_km, MapStyle style, int detail, int manual_zoom) {
+  const int zoom = (manual_zoom >= 1 && manual_zoom <= 17) ? manual_zoom : zoomForRange(home_lat, range_km, detail);
   const int world_tiles = 1 << zoom;
   const double km_per_px = (double)range_km / RADAR_RADIUS;
   const double km_per_deg_lon = 111.32 * cos(home_lat * PI_D / 180.0);
@@ -57,53 +57,77 @@ int composeMap(MapImage &out, TileSource &src, double home_lat, double home_lon,
   int ty0 = (int)floor(gy[0] / TILE_SIZE), ty1 = (int)floor(gy[SCREEN_H - 1] / TILE_SIZE);
   int tx0 = (int)floor(gx[0] / TILE_SIZE), tx1 = (int)floor(gx[SCREEN_W - 1] / TILE_SIZE);
   const float limit = (RADAR_RADIUS + 1.5f) * (RADAR_RADIUS + 1.5f);
-  for (int ty = ty0; ty <= ty1; ty++)
+  auto lowerBound = [](const double *arr, int n, double val) {
+    int lo = 0, hi = n;
+    while (lo < hi) { const int mid = (lo + hi) >> 1; if (arr[mid] < val) lo = mid + 1; else hi = mid; }
+    return lo;
+  };
+  for (int ty = ty0; ty <= ty1; ty++) {
+    if (ty < 0 || ty >= world_tiles) continue;                          // beyond the poles
+    // Tight row range for this tile (gy increases monotonically with y). Zero extra RAM.
+    const double base_y = (double)ty * TILE_SIZE;
+    const int y_start = lowerBound(gy, SCREEN_H, base_y);
+    const int y_end = lowerBound(gy, SCREEN_H, base_y + TILE_SIZE);
+    if (y_start >= y_end) continue;
     for (int tx = tx0; tx <= tx1; tx++) {
-      if (ty < 0 || ty >= world_tiles) continue;                          // beyond the poles
       int wrapped = ((tx % world_tiles) + world_tiles) % world_tiles;     // across the date line
       const uint16_t *t = src.tile(zoom, wrapped, ty);
       if (!t) { missing++; continue; }
+      const double base_x = (double)tx * TILE_SIZE;
+      const int x_start = lowerBound(gx, SCREEN_W, base_x);
+      const int x_end = lowerBound(gx, SCREEN_W, base_x + TILE_SIZE);
+      if (x_start >= x_end) continue;
       // Tile pixels rarely line up one-to-one with screen pixels (the zoom levels are a factor of two apart), so each
       // screen pixel is a blend of the four tile pixels around it. Taking just the nearest one looks blocky.
-      for (int y = 0; y < SCREEN_H; y++) {
-        if ((int)floor(gy[y]) - ty * TILE_SIZE < 0 || (int)floor(gy[y]) - ty * TILE_SIZE >= TILE_SIZE) continue;
-        double sy = gy[y] - 0.5 - ty * TILE_SIZE;                         // in tile pixels, measured from pixel centres
-        int y0 = (int)floor(sy), wy = (int)((sy - y0) * 256);
-        int ya = y0 < 0 ? 0 : y0, yb = y0 + 1 > TILE_SIZE - 1 ? TILE_SIZE - 1 : y0 + 1;   // at a tile's edge, repeat its edge
-        float dy = y - CENTRE;
-        for (int x = 0; x < SCREEN_W; x++) {
-          int px = (int)floor(gx[x]) - tx * TILE_SIZE;
-          if (px < 0 || px >= TILE_SIZE) continue;
-          float dx = x - CENTRE;
-          if (dx * dx + dy * dy > limit) continue;                        // outside the glass
-          if (shrink > 1) {                                               // several tile pixels per screen pixel: average them
+      for (int y = y_start; y < y_end; y++) {
+        const float dy = y - CENTRE;
+        const float h2 = limit - dy * dy;
+        if (h2 < 0) continue;
+        const float half = sqrtf(h2);
+        int xs = (int)ceilf(CENTRE - half);
+        int xe = (int)floorf(CENTRE + half) + 1;
+        if (xs < x_start) xs = x_start;
+        if (xe > x_end) xe = x_end;
+        if (xs >= xe) continue;
+        uint16_t *out_row = out.px + y * SCREEN_W;
+        if (shrink > 1) {                                               // several tile pixels per screen pixel: average them
+          const int n = shrink * shrink;
+          for (int x = xs; x < xe; x++) {
             int r = 0, g = 0, b = 0;
             for (int j = 0; j < shrink; j++) {
               int qy = (int)floor(gy[y] + ((j + 0.5) / shrink - 0.5) * step) - ty * TILE_SIZE;
               qy = qy < 0 ? 0 : qy > TILE_SIZE - 1 ? TILE_SIZE - 1 : qy;
+              const uint16_t *trow = t + qy * TILE_SIZE;
               for (int i = 0; i < shrink; i++) {
                 int qx = (int)floor(gx[x] + ((i + 0.5) / shrink - 0.5) * step) - tx * TILE_SIZE;
                 qx = qx < 0 ? 0 : qx > TILE_SIZE - 1 ? TILE_SIZE - 1 : qx;
-                uint16_t q = t[qy * TILE_SIZE + qx];
+                const uint16_t q = trow[qx];
                 r += q >> 11; g += (q >> 5) & 63; b += q & 31;
               }
             }
-            int n = shrink * shrink;
-            out.px[y * SCREEN_W + x] = restyle((Color)(((r + n / 2) / n << 11) | ((g + n / 2) / n << 5) | ((b + n / 2) / n)), style);
-            continue;
+            out_row[x] = restyle((Color)(((r + n / 2) / n << 11) | ((g + n / 2) / n << 5) | ((b + n / 2) / n)), style);
           }
-          double sx = gx[x] - 0.5 - tx * TILE_SIZE;
-          int x0 = (int)floor(sx), wx = (int)((sx - x0) * 256);
-          int xa = x0 < 0 ? 0 : x0, xb = x0 + 1 > TILE_SIZE - 1 ? TILE_SIZE - 1 : x0 + 1;
-          uint16_t p00 = t[ya * TILE_SIZE + xa], p01 = t[ya * TILE_SIZE + xb], p10 = t[yb * TILE_SIZE + xa], p11 = t[yb * TILE_SIZE + xb];
-          int w00 = (256 - wx) * (256 - wy), w01 = wx * (256 - wy), w10 = (256 - wx) * wy, w11 = wx * wy;   // sum to 65536
-          int r = ((p00 >> 11) * w00 + (p01 >> 11) * w01 + (p10 >> 11) * w10 + (p11 >> 11) * w11 + 32768) >> 16;
-          int g = (((p00 >> 5) & 63) * w00 + ((p01 >> 5) & 63) * w01 + ((p10 >> 5) & 63) * w10 + ((p11 >> 5) & 63) * w11 + 32768) >> 16;
-          int b = ((p00 & 31) * w00 + (p01 & 31) * w01 + (p10 & 31) * w10 + (p11 & 31) * w11 + 32768) >> 16;
-          out.px[y * SCREEN_W + x] = restyle((Color)((r << 11) | (g << 5) | b), style);
+          continue;
+        }
+        const double sy = gy[y] - 0.5 - base_y;                         // in tile pixels, measured from pixel centres
+        const int y0 = (int)floor(sy), wy = (int)((sy - y0) * 256);
+        const int iwy = 256 - wy;
+        const int ya = y0 < 0 ? 0 : y0, yb = y0 + 1 > TILE_SIZE - 1 ? TILE_SIZE - 1 : y0 + 1;   // at a tile's edge, repeat its edge
+        const uint16_t *ta = t + ya * TILE_SIZE, *tb = t + yb * TILE_SIZE;
+        for (int x = xs; x < xe; x++) {
+          const double sx = gx[x] - 0.5 - base_x;
+          const int x0 = (int)floor(sx), wx = (int)((sx - x0) * 256), iwx = 256 - wx;
+          const int xa = x0 < 0 ? 0 : x0, xb = x0 + 1 > TILE_SIZE - 1 ? TILE_SIZE - 1 : x0 + 1;
+          const uint16_t p00 = ta[xa], p01 = ta[xb], p10 = tb[xa], p11 = tb[xb];
+          const int w00 = iwx * iwy, w01 = wx * iwy, w10 = iwx * wy, w11 = wx * wy;   // sum to 65536
+          const int r = ((p00 >> 11) * w00 + (p01 >> 11) * w01 + (p10 >> 11) * w10 + (p11 >> 11) * w11 + 32768) >> 16;
+          const int g = (((p00 >> 5) & 63) * w00 + ((p01 >> 5) & 63) * w01 + ((p10 >> 5) & 63) * w10 + ((p11 >> 5) & 63) * w11 + 32768) >> 16;
+          const int b = ((p00 & 31) * w00 + (p01 & 31) * w01 + (p10 & 31) * w10 + (p11 & 31) * w11 + 32768) >> 16;
+          out_row[x] = restyle((Color)((r << 11) | (g << 5) | b), style);
         }
       }
     }
+  }
   out.missing = missing;
   out.version++;
   out.ready = true;

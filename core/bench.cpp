@@ -83,6 +83,8 @@ void benchStart(Radar &r, const BenchScene &s, BenchData &d) {
         d.pic.px[y * LOGO_SIZE + x] = rgb(200, x * 6, y * 6);
         d.pic.alpha[y * LOGO_SIZE + x] = (uint8_t)(edge <= 0 ? 0 : edge >= 2 ? 255 : edge * 127);
       }
+    uint32_t h = mixBytes(mixBytes(23, d.pic.px, sizeof d.pic.px), d.pic.alpha, sizeof d.pic.alpha);
+    d.pic.hash = h ? h : 1;
     r.logos = &d;
   }
   if (s.extras) {

@@ -28,9 +28,12 @@ Press Button::feed(bool pressed, uint32_t now) {
 void setPage(Radar &r, Page p, uint32_t now) {
   r.page = (uint8_t)((int)p < (int)Page::Count ? p : Page::Radar);
   r.page_since_ms = now;
+  r.page_sec_ms = now;
+  r.page_elapsed_s = 0;
 }
 
 void doPress(Press p, Radar &r, Watch &w, uint32_t now) {
+  const uint8_t prev_page = r.page;
   switch (p) {
     case Press::Short:
       if (w.press(r, now)) setPage(r, Page::Radar, now);              // going to look at an emergency, or coming home
@@ -43,10 +46,63 @@ void doPress(Press p, Radar &r, Watch &w, uint32_t now) {
       break;
     default: break;
   }
+  if (p == Press::Short || p == Press::Double || p == Press::Long) {
+    if (r.page == (uint8_t)Page::Radar && prev_page != (uint8_t)Page::Radar) {
+      // Returning to Radar restarts the automatic rotation loop cleanly.
+      r.rot_btn_paused = false;
+      r.page_since_ms = now;
+      r.page_sec_ms = now;
+      r.page_elapsed_s = 0;
+    } else {
+      r.rot_btn_paused = true;
+      r.last_btn_ms = now;
+    }
+  }
+}
+
+static int nextRotPage(const Settings &s, int cur) {
+  for (int step = 1; step <= CLOCK_PAGES; step++) {
+    int p = (cur + step) % CLOCK_PAGES;
+    if (((s.page_rot_mask >> p) & 1) && s.page_dwell_s[p] > 0) return p;
+  }
+  return -1;
 }
 
 void pageTick(Radar &r, const Watch &w, int cycle_s, uint32_t now) {
-  if (cycle_s <= 0 || w.away || w.alerting()) { if (cycle_s <= 0) r.page_since_ms = now; return; }
+  if (w.away || w.alerting()) { r.page_sec_ms = now; r.page_since_ms = now; return; }
+  if (r.rot_btn_paused) {
+    if ((int32_t)(now - r.last_btn_ms) >= 60000) {
+      // 1 minute without pressing any button: resume loop cleanly.
+      r.rot_btn_paused = false;
+      r.page_sec_ms = now;
+      r.page_since_ms = now;
+      r.page_elapsed_s = 0;
+    } else {
+      r.page_sec_ms = now;
+      r.page_since_ms = now;
+      return;
+    }
+  }
+  if (r.set.page_rot_enabled) {
+    const int cur = r.page < CLOCK_PAGES ? r.page : 0;
+    const bool cur_ok = (((r.set.page_rot_mask >> cur) & 1) != 0) && r.set.page_dwell_s[cur] > 0;
+    if (!cur_ok) {
+      int np = nextRotPage(r.set, cur);
+      if (np >= 0) setPage(r, (Page)np, now);
+      return;
+    }
+    if (!r.page_sec_ms) r.page_sec_ms = now;
+    uint32_t diff = now - r.page_sec_ms;
+    if (diff > 5000UL) { r.page_sec_ms = now; r.page_elapsed_s++; }
+    else while (diff >= 1000UL) { r.page_sec_ms += 1000UL; r.page_elapsed_s++; diff -= 1000UL; }
+    if (r.page_elapsed_s >= r.set.page_dwell_s[cur]) {
+      int np = nextRotPage(r.set, cur);
+      if (np >= 0) setPage(r, (Page)np, now);
+      else { r.page_elapsed_s = 0; r.page_sec_ms = now; }
+    }
+    return;
+  }
+  if (cycle_s <= 0) { r.page_since_ms = now; return; }
   if (now - r.page_since_ms >= (uint32_t)cycle_s * 1000UL) setPage(r, nextPage(r.set, (Page)r.page), now);
 }
 
@@ -75,9 +131,12 @@ static bool isNumber(const char *v) {
 
 // Settings a one-line request may change: what is on the screen, not where data comes from or where the radar is.
 static const char *const NUMBERS[] = {"brightness", "map_style", "map_brightness", "max_aircraft", "map_detail", "sweep_seconds", "sweep_glow", "refresh_s",
-                                      "range_km", "night", "night_brightness", "night_start_min", "night_end_min", "units", "page_cycle_s",
-                                      "overhead_km", nullptr};
-static const char *const WORDS[] = {"font", "board_airport", nullptr};
+                                      "range_km", "night", "night_brightness", "night_start_min", "night_end_min", "units", "temp_unit", "wind_unit", "dist_unit",
+                                      "precip_unit", "alt_unit", "speed_unit", "hud_opacity", "credit_opacity", "label_limit", "card_opacity",
+                                      "card_seconds", "card_pause_s", "map_zoom_manual", "map_schedule", "start_page", "alert_seconds",
+                                      "min_alt_ft", "max_alt_ft", "rain_opacity", "page_cycle_s",
+                                      "overhead_km", "clock_size", "clock_x", "clock_y", "clock_style", nullptr};
+static const char *const WORDS[] = {"font", "board_airport", "lang", "card_fields", nullptr};
 
 Cmd command(const char *name, const char *value, Radar &r, Watch &w, uint32_t now, char *json, size_t n) {
   static const char *const ON[] = {"on", "true", "1", "yes", nullptr}, *const OFF[] = {"off", "false", "0", "no", nullptr};
@@ -110,6 +169,12 @@ Cmd command(const char *name, const char *value, Radar &r, Watch &w, uint32_t no
       if (strcmp(r.ac[i].callsign, value) == 0) { r.selected = i; r.last_cycle_ms = now; setPage(r, Page::Radar, now); return Cmd::Done; }
     return Cmd::Bad;
   }
+  if (strcmp(name, "clock") == 0) {
+    bool to;
+    if (word(value, ON)) to = true; else if (word(value, OFF)) to = false; else if (strcmp(value, "toggle") == 0) to = !r.set.clocks[0].enabled; else return Cmd::Bad;
+    snprintf(json, n, "{\"clock\":%s}", to ? "true" : "false");
+    return Cmd::Settings;
+  }
   if (bool *t = toggleByName(r.set, name)) {
     bool to;
     if (word(value, ON)) to = true; else if (word(value, OFF)) to = false; else if (strcmp(value, "toggle") == 0) to = !*t; else return Cmd::Bad;
@@ -124,7 +189,7 @@ Cmd command(const char *name, const char *value, Radar &r, Watch &w, uint32_t no
   if (word(name, WORDS)) {
     if (strlen(value) > 15) return Cmd::Bad;
     for (const char *p = value; *p; p++)
-      if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9'))) return Cmd::Bad;
+      if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-')) return Cmd::Bad;
     snprintf(json, n, "{\"%s\":\"%s\"}", name, value);
     return Cmd::Settings;
   }

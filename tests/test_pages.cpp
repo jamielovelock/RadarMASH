@@ -4,6 +4,7 @@
 #include "../core/config.h"
 #include "../core/control.h"
 #include "../core/pages.h"
+#include "../core/qr.h"
 #include "test.h"
 #include <stdio.h>
 #include <string.h>
@@ -175,6 +176,7 @@ TEST(every_page_draws_the_same_in_strips_full_or_empty) {
 
 TEST(visitor_notice_in_the_units_asked_for) {
   Radar &r = *freshRadar();
+  r.set.lang = Lang::En;
   r.count = 1;
   r.ac[0] = plane("aaa002", "ASCOT1", 51.0, -0.9); r.ac[0].shape = Shape::Military; snprintf(r.ac[0].type, 5, "A400");
   { Visitors v; v.check(r, "", false, 1000); CHECK(strstr(v.line2, "km E") && strstr(v.line2, "FL300")); }
@@ -187,6 +189,7 @@ TEST(visitor_notice_in_the_units_asked_for) {
 
 TEST(visitors_are_announced_once) {
   Radar &r = *freshRadar();
+  r.set.lang = Lang::En;
   Visitors v;
   r.count = 3;
   r.ac[0] = plane("aaa001", "ORDNRY", 51.05, -1.0); snprintf(r.ac[0].type, 5, "A320");
@@ -215,6 +218,7 @@ TEST(visitors_are_announced_once) {
   CHECK(typeListed("A388,B744", "B744") && !typeListed("A388,B744", "B74") && !typeListed("A388", "") && !typeListed("", "A388"));
   // helicopters only when asked, and nothing out of view
   Radar &q = *freshRadar();
+  q.set.lang = Lang::En;
   Visitors h;
   q.count = 2; q.ac[0] = plane("ccc001", "HELI1", 51.02, -1.0); q.ac[0].shape = Shape::Heli;
   q.ac[1] = plane("ccc002", "FARMIL", 53.0, -1.0); q.ac[1].shape = Shape::Military;
@@ -222,6 +226,116 @@ TEST(visitors_are_announced_once) {
   CHECK(h.until == 0);
   h.check(q, "", true, 2000);
   CHECK(strncmp(h.line1, "HELICOPTER HELI1", 16) == 0);
+  CHECK(strcmp(weatherText(61, Lang::PtBr), "Chuva fraca") == 0);
+  CHECK(strcmp(weatherText(61, Lang::Es), "Lluvia debil") == 0);
+  Radar &pt = *freshRadar();
+  pt.set.lang = Lang::PtBr;
+  pt.count = 1; pt.ac[0] = plane("ddd001", "FAB01", 51.0, -0.9); pt.ac[0].shape = Shape::Military;
+  Visitors pv; pv.check(pt, "", false, 1000);
+  CHECK(strncmp(pv.line1, "MILITAR FAB01", 13) == 0 && strstr(pv.line2, "km L") != nullptr);
+  // Every WMO code in all 3 languages must be pure ASCII (32..126) so embedded fonts never draw '?'.
+  const int wmo[] = {0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99};
+  const Lang langs[] = {Lang::PtBr, Lang::En, Lang::Es};
+  for (Lang l : langs) {
+    for (int code : wmo) {
+      const char *t = weatherText(code, l);
+      CHECK(t && t[0] != 0);
+      for (const unsigned char *s = (const unsigned char *)t; *s; s++) CHECK(*s >= 32 && *s <= 126);
+    }
+  }
+  // All 3 languages render Weather, Board, and Log pages identically in strips.
+  PageData pd;
+  pd.wx_wanted = true; pd.wx.have = true; pd.wx.temp_c = 25; pd.wx.feels_c = 26; pd.wx.code = 61;
+  pd.wx.wind_kmh = 18; pd.wx.wind_deg = 90; pd.wx.gust_kmh = 32; pd.wx.humidity = 70; pd.wx.cloud = 80;
+  pd.wx.rain_mm = 1.5f; pd.wx.pressure_hpa = 1012; pd.wx.sunrise_min = 360; pd.wx.sunset_min = 1080; pd.wx.days = 3;
+  pd.wx.day[0] = {1, 61, 28, 19, 80}; pd.wx.day[1] = {2, 0, 30, 18, 10}; pd.wx.day[2] = {3, 2, 27, 17, 20};
+  Sighting sg; snprintf(sg.hex, 7, "e48abc"); snprintf(sg.callsign, 9, "TAM3456"); snprintf(sg.type, 5, "A320");
+  snprintf(sg.origin, 5, "SBSP"); snprintf(sg.dest, 5, "SBRJ"); sg.alt_ft = 24000; sg.min_km = 1.2f; sg.last_ms = 1000;
+  pd.seen.e[0] = sg; pd.seen.n = 1;
+  Radar &lr = *freshRadar(); lr.pages = &pd;
+  for (Lang l : langs) {
+    lr.set.lang = l;
+    for (int pg = 1; pg <= 3; pg++) {
+      lr.page = (uint8_t)pg;
+      CHECK(sameInStrips(lr));
+    }
+  }
+}
+
+TEST(v060_weather_openweather_rainviewer_clock_and_qr) {
+  // Open-Meteo visibility field
+  const char *om_vis = "{\"current\":{\"temperature_2m\":22.5,\"weather_code\":1,\"visibility\":12500}}";
+  Weather w;
+  CHECK(parseWeather(om_vis, strlen(om_vis), w) && w.visibility_m > 12499.0f && w.visibility_m < 12501.0f);
+
+  // OpenWeatherMap parser
+  const char *owm =
+      "{\"weather\":[{\"id\":500,\"icon\":\"10d\"}],\"main\":{\"temp\":24.2,\"feels_like\":25.0,\"humidity\":78,\"pressure\":1011},"
+      "\"visibility\":8000,\"wind\":{\"speed\":5.0,\"deg\":180,\"gust\":9.0},\"clouds\":{\"all\":75},\"rain\":{\"1h\":2.4},"
+      "\"timezone\":-10800,\"sys\":{\"sunrise\":1760000000,\"sunset\":1760044000}}";
+  Weather ow;
+  CHECK(parseWeatherOpenWeather(owm, strlen(owm), ow));
+  CHECK(ow.have && ow.code == 61 && ow.is_day && ow.humidity == 78 && ow.cloud == 75);
+  CHECK(ow.wind_kmh > 17.9f && ow.wind_kmh < 18.1f && ow.gust_kmh > 32.3f && ow.rain_mm > 2.3f && ow.visibility_m == 8000.0f);
+  CHECK(ow.utc_offset_min == -180 && ow.sunrise_min >= 0 && ow.sunset_min >= 0);
+
+  // RainViewer latest frame parser
+  const char *rv = "{\"host\":\"https://tilecache.rainviewer.com\",\"radar\":{\"past\":[{\"time\":100,\"path\":\"/v2/radar/old\"},{\"time\":200,\"path\":\"/v2/radar/new\"}]}}";
+  char host[64], path[96]; long long ts = 0;
+  CHECK(parseRainViewerLatest(rv, strlen(rv), host, path, ts));
+  CHECK(strcmp(host, "https://tilecache.rainviewer.com") == 0 && strcmp(path, "/v2/radar/new") == 0 && ts == 200);
+  const char *rv_bad = "{\"host\":\"http://evil.com\",\"radar\":{\"past\":[{\"time\":1,\"path\":\"/x\"}]}}";
+  CHECK(!parseRainViewerLatest(rv_bad, strlen(rv_bad), host, path, ts));
+
+  // Clock 12h/24h formatting
+  char cb[16];
+  formatClockTime(cb, sizeof cb, 0, false, true); CHECK(strcmp(cb, "12:00") == 0);
+  formatClockTime(cb, sizeof cb, 3 * 60 + 30, false, true); CHECK(strcmp(cb, "03:30") == 0);
+  formatClockTime(cb, sizeof cb, 12 * 60 + 5, false, true); CHECK(strcmp(cb, "12:05") == 0);
+  formatClockTime(cb, sizeof cb, 15 * 60 + 30, false, true); CHECK(strcmp(cb, "03:30") == 0);
+  formatClockTime(cb, sizeof cb, 14 * 60 + 30, true, false); CHECK(strcmp(cb, "14:30Z") == 0);
+  formatClockTime(cb, sizeof cb, 15 * 60 + 30, true, true); CHECK(strcmp(cb, "03:30Z") == 0);
+
+  // Map schedule switching
+  Settings ms;
+  ms.map_style = MapStyle::Green; ms.map_schedule = 0;
+  CHECK(effectiveMapStyle(ms, 720, ow) == MapStyle::Green);
+  ms.map_schedule = 1; ms.map_bright_min = 7 * 60; ms.map_dark_min = 19 * 60;
+  CHECK(effectiveMapStyle(ms, 12 * 60, ow) == MapStyle::AsIs);
+  CHECK(effectiveMapStyle(ms, 22 * 60, ow) == MapStyle::Dark);
+
+  // Watchlist match & Jumbo/Heavy alert mask
+  CHECK(watchlistMatch("BAW123,4ca123", "baw123", "000000"));
+  CHECK(watchlistMatch("BAW123,4ca123", "OTHER", "4CA123"));
+  CHECK(!watchlistMatch("BAW123,4ca123", "BAW12", "4CA12"));
+
+  // Weather page with WindUnit::Ms, PrecipUnit::In, DistUnit::Nm, Visibility & Time 12h renders cleanly in strips
+  PageData pd;
+  pd.wx_wanted = true; pd.wx = ow; pd.wx.visibility_m = 9260;
+  pd.units_split = true; pd.wind_unit = WindUnit::Ms; pd.precip_unit = PrecipUnit::In; pd.dist_unit = DistUnit::Nm;
+  pd.time_12h = true; pd.wx_mask = WX_ALL;
+  Radar &r = *freshRadar(); r.pages = &pd; r.page = (uint8_t)Page::Weather;
+  r.set.time_12h = true; r.set.units_split = true; r.set.wind_unit = WindUnit::Ms; r.set.dist_unit = DistUnit::Nm;
+  CHECK(sameInStrips(r));
+
+  // QR encoder Versions 1..3 + empty/overflow checks + finder pattern integrity + strip parity overlay
+  QrCode q;
+  CHECK(!encodeQr("", q));
+  CHECK(encodeQr("http://192.0.2.100/", q) && q.size == 25);
+  CHECK(q.at(0, 0) && q.at(6, 0) && q.at(0, 6) && q.at(3, 3) && !q.at(1, 1));
+  CHECK(q.at(q.size - 1, 0) && q.at(0, q.size - 1) && q.at(8, q.size - 8));
+  CHECK(!encodeQr("http://this-url-is-definitely-longer-than-fifty-three-bytes-in-total.example/", q));
+  r.page = 0; snprintf(r.qr_url, sizeof r.qr_url, "http://192.0.2.100/");
+  CHECK(sameInStrips(r));
+  r.qr_url[0] = 0;
+
+  // Compact card + vectors + label_limit + registration field render identically in strips
+  r.set.card = true; r.set.compact_card = true; r.set.card_opacity = 70; r.set.show_vectors = true;
+  r.set.label_limit = 1; snprintf(r.set.card_fields, sizeof r.set.card_fields, "123456");
+  r.count = 2; r.ac[0] = plane("e48abc", "TAM3456", 51.02, -1.0); snprintf(r.ac[0].reg, sizeof r.ac[0].reg, "PR-MYK");
+  r.ac[1] = plane("e48def", "GLO1234", 50.98, -1.0);
+  r.selected = 0;
+  CHECK(sameInStrips(r));
 }
 
 TEST(range_follows_the_nearest_aircraft) {

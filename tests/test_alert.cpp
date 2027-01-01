@@ -47,6 +47,9 @@ TEST(alert_press_goes_to_look_and_press_again_comes_home) {
   w.found(&far, 1);
   w.tick(r, 1000, true);
   CHECK(w.alerting());
+  CHECK(strncmp(r.alert, "7700 MAYDAY1", 12) == 0 && strstr(r.alert2, "km: toque p/ ver") != nullptr);
+  r.set.lang = Lang::En;
+  w.tick(r, 1200, true);
   CHECK(strncmp(r.alert, "7700 MAYDAY1", 12) == 0 && strstr(r.alert2, "km away") != nullptr);
   r.set.units = Units::Imperial;                             // the same notice in miles
   w.tick(r, 1500, true);
@@ -60,6 +63,9 @@ TEST(alert_press_goes_to_look_and_press_again_comes_home) {
   CHECK(w.away);
   w.tick(r, 2100, true);
   CHECK(strstr(r.alert2, "home") != nullptr);
+  r.set.lang = Lang::PtBr;
+  w.tick(r, 2150, true);
+  CHECK(strstr(r.alert2, "toque para voltar") != nullptr);
   r.tick(2200);
   CHECK((r.selected) == (0));                           // held on it: no cycling away
 
@@ -155,14 +161,14 @@ TEST(clock_offset_reply_is_read_and_checked) {
 
 TEST(clock_settings_round_trip_and_clamp) {
   Config c;
-  CHECK(c.utc_auto && c.utc_offset_min == 0 && c.set.clock && c.set.alerts);
+  CHECK(c.utc_auto && c.utc_offset_min == 0 && c.set.clocks[0].enabled && c.set.alerts);
   const char *j = "{\"utc_auto\":false,\"utc_offset_min\":330,\"clock\":false,\"alerts\":false}";
   CHECK(configFromJson(j, strlen(j), c));
   char buf[CONFIG_JSON_MAX];
   CHECK(configToJson(c, buf, sizeof buf) > 0);
   Config d;
   CHECK(configFromJson(buf, strlen(buf), d));
-  CHECK(!d.utc_auto && d.utc_offset_min == 330 && !d.set.clock && !d.set.alerts);
+  CHECK(!d.utc_auto && d.utc_offset_min == 330 && !d.set.clocks[0].enabled && !d.set.alerts);
   const char *wild = "{\"utc_offset_min\":100000}";
   configFromJson(wild, strlen(wild), d);
   CHECK(((int)d.utc_offset_min) == (840));

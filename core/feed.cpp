@@ -70,7 +70,7 @@ static bool num(json::Span obj, const char *key, double &out) {
   return json::member(obj, key, v) && json::number(v, out) && isfinite(out);
 }
 
-int parseAircraft(const char *text, size_t len, double home_lat, double home_lon, bool include_ground, Aircraft *out, int max) {
+int parseAircraft(const char *text, size_t len, double home_lat, double home_lon, bool include_ground, Aircraft *out, int max, bool alt_geom) {
   json::Span root = json::parse(text, len), list;
   if (!json::isObject(root)) return -1;
   if (!json::member(root, "ac", list) && !json::member(root, "aircraft", list)) return -1;
@@ -92,17 +92,25 @@ int parseAircraft(const char *text, size_t len, double home_lat, double home_lon
     if (category[0] == 'C' || strcmp(a.type, "TWR") == 0) continue;      // vehicles, masts and control towers
 
     json::Span alt;
-    if (json::member(item, "alt_baro", alt)) {
-      if (json::number(alt, v)) a.alt_ft = (int)(v < -2000 ? -2000 : v > 99900 ? 99900 : v);
-      else a.on_ground = true;                                          // the feed sends the word "ground"
-    } else if (num(item, "alt_geom", v)) a.alt_ft = (int)(v < -2000 ? -2000 : v > 99900 ? 99900 : v);
+    bool have_alt = false;
+    if (json::member(item, "alt_baro", alt) && !json::number(alt, v)) {
+      a.on_ground = true;                                               // the feed sends the word "ground"
+    }
+    if (!a.on_ground) {
+      if (alt_geom && num(item, "alt_geom", v)) { a.alt_ft = (int)(v < -2000 ? -2000 : v > 99900 ? 99900 : v); have_alt = true; }
+      else if (json::member(item, "alt_baro", alt) && json::number(alt, v)) { a.alt_ft = (int)(v < -2000 ? -2000 : v > 99900 ? 99900 : v); have_alt = true; }
+      if (!have_alt && num(item, "alt_geom", v)) a.alt_ft = (int)(v < -2000 ? -2000 : v > 99900 ? 99900 : v);
+    }
     if (a.on_ground && !include_ground) continue;
 
     str(item, "hex", a.hex, sizeof a.hex);
+    str(item, "r", a.reg, sizeof a.reg);
     char sq[8];
     if (str(item, "squawk", sq, sizeof sq) && strlen(sq) == 4 && strspn(sq, "01234567") == 4) memcpy(a.squawk, sq, 5);
-    if (!str(item, "flight", a.callsign, sizeof a.callsign) && !str(item, "r", a.callsign, sizeof a.callsign))
-      snprintf(a.callsign, sizeof a.callsign, "%s", a.hex);
+    if (!str(item, "flight", a.callsign, sizeof a.callsign)) {
+      if (a.reg[0]) snprintf(a.callsign, sizeof a.callsign, "%.8s", a.reg);
+      else snprintf(a.callsign, sizeof a.callsign, "%s", a.hex);
+    }
     airlineFromCallsign(a.callsign, a.airline_icao);
     if (num(item, "gs", v)) a.speed_kt = (float)(v < 0 ? 0 : v > 9999 ? 9999 : v);
     if (num(item, "baro_rate", v) || num(item, "geom_rate", v)) a.climb_fpm = (int16_t)(v < -30000 ? -30000 : v > 30000 ? 30000 : v);

@@ -7,7 +7,7 @@
 namespace rm {
 
 bool makeLogo(const uint8_t *rgba, int w, int h, Logo &out) {
-  memset(&out, 0, sizeof out);
+  out = Logo();
   if (!rgba || w < 1 || h < 1 || w > 1024 || h > 1024) return false;
   // the largest size with the picture's shape that fits the square, centred
   int tw = w >= h ? LOGO_SIZE : (LOGO_SIZE * w + h / 2) / h, th = h >= w ? LOGO_SIZE : (LOGO_SIZE * h + w / 2) / w;
@@ -33,6 +33,8 @@ bool makeLogo(const uint8_t *rgba, int w, int h, Logo &out) {
       out.px[i] = a ? rgb((int)(r / a), (int)(g / a), (int)(b / a)) : 0;
     }
   }
+  uint32_t lh = mixBytes(mixBytes(23, out.px, sizeof out.px), out.alpha, sizeof out.alpha);
+  out.hash = lh ? lh : 1;
   return true;
 }
 

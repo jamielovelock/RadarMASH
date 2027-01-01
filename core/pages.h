@@ -23,8 +23,11 @@ Page nextPage(const Settings &s, Page current);       // the next page that is s
 constexpr const char *WEATHER_OPEN_METEO =
     "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&timezone=auto"
     "&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,cloud_cover,"
-    "wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,is_day"
+    "wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,visibility,is_day"
     "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&forecast_days=3";
+constexpr const char *WEATHER_OPENWEATHER =
+    "https://api.openweathermap.org/data/2.5/weather?lat={lat}&lon={lon}&units=metric&appid={key}";
+constexpr const char *RAINVIEWER_URL = "https://api.rainviewer.com/public/weather-maps.json";
 constexpr int WEATHER_EVERY_S = 900;                  // the service updates every quarter of an hour
 
 struct WeatherDay {
@@ -36,6 +39,7 @@ struct WeatherDay {
 struct Weather {
   bool have = false;
   float temp_c = 0, feels_c = 0, wind_kmh = 0, gust_kmh = 0, rain_mm = 0, pressure_hpa = 0;
+  float visibility_m = -1;    // metres; -1 if not reported
   int16_t wind_deg = 0;       // where the wind comes FROM, degrees clockwise from north
   uint8_t humidity = 0, cloud = 0, code = 0;
   bool is_day = true;
@@ -46,7 +50,15 @@ struct Weather {
 };
 // False (leaving `out` alone) unless the reply has at least a temperature and a weather code that make sense.
 bool parseWeather(const char *text, size_t len, Weather &out);
-const char *weatherText(int code);                    // "Light rain"; "" for a code not known
+bool parseWeatherOpenWeather(const char *text, size_t len, Weather &out);
+bool parseWeatherAuto(const char *format, const char *text, size_t len, Weather &out);
+// Reads the latest past radar tile path from RainViewer's public weather-maps.json.
+bool parseRainViewerLatest(const char *text, size_t len, char host[64], char path[96], long long &ts);
+const char *weatherText(int code, Lang lang = Lang::En);   // "Light rain" / "Chuva fraca"; "" for a code not known
+// Format clock minutes as "14:05", "14:05Z", "03:30", or "03:30Z".
+void formatClockTime(char *out, size_t n, int clock_min, bool utc, bool time_12h);
+// Effective map style considering Settings::map_schedule (0 manual, 1 local time, 2 sunrise/sunset).
+MapStyle effectiveMapStyle(const Settings &s, int clock_min, const Weather &wx);
 
 // Night dimming. mode 0: never. 1: between sunset and sunrise (needs the weather). 2: between two set times.
 // clock_min is local minutes after midnight, or -1 if the time is not known (then it is not night).
@@ -75,6 +87,15 @@ struct PageData {
   Sightings seen;
   char airport[5] = "";       // the board's airport; empty: whichever is seen most
   Units units = Units::MetricKmh;
+  bool units_split = false;
+  TempUnit temp_unit = TempUnit::C;
+  WindUnit wind_unit = WindUnit::Kmh;
+  DistUnit dist_unit = DistUnit::Km;
+  PrecipUnit precip_unit = PrecipUnit::Mm;
+  AltUnit alt_unit = AltUnit::Ft;
+  SpeedUnit speed_unit = SpeedUnit::Kt;
+  bool time_12h = false;
+  uint16_t wx_mask = WX_ALL;
   float overhead_km = 3;      // how close counts as "overhead" for the log
   int utc_offset_min = 0;     // for showing when things were seen
 };
@@ -84,6 +105,7 @@ void drawPage(Canvas &c, const Radar &r, const PageData &d);   // r.page says wh
 // ---- unusual visitors ----
 // Military aircraft, and any type on the user's list, get a notice at the top of the scope when they come into view.
 bool typeListed(const char *list, const char *type);  // list is "A388,B744,C17"; whole codes only
+bool watchlistMatch(const char *watchlist, const char *callsign, const char *hex);
 struct Visitors {
   char seen[16][7] = {};
   uint32_t seen_ms[16] = {};
@@ -92,7 +114,7 @@ struct Visitors {
   char line1[24] = "", line2[40] = "";
   bool forced = false;                // the notice is the radar's own (see say), shown even with visitor notices off
   // After each update from the feed (not while away). Highlights the newcomer and starts its notice.
-  void check(Radar &r, const char *types, bool helicopters, uint32_t now_ms);
+  void check(Radar &r, const char *types, bool helicopters, uint32_t now_ms, const char *watchlist = "", uint8_t alert_mask = ALERT_DEFAULT, uint8_t alert_seconds = 30);
   // Once a frame, after Watch::tick: puts the notice up unless an emergency already has the space.
   void tick(Radar &r, uint32_t now_ms, bool enabled);
   // The same notice space, for the radar to say something of its own for a few seconds.
